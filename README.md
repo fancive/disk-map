@@ -38,7 +38,17 @@ Measured on Apple M5 (10 cores) over **40,458 directories / 269,239 files (18.64
 
 ## Install
 
-Download the prebuilt macOS app or CLI from [GitHub Releases](https://github.com/fancive/disk-map/releases), or build from source (requires macOS, Rust, Node.js 20+, and `pnpm`):
+### Homebrew (recommended)
+
+```bash
+# macOS desktop app
+brew install --cask fancive/tap/disk-map
+
+# Standalone CLI
+brew install fancive/tap/disk-map
+```
+
+Or download directly from [GitHub Releases](https://github.com/fancive/disk-map/releases), or build from source (requires macOS, Rust, Node.js 20+, and `pnpm`):
 
 ```bash
 pnpm install

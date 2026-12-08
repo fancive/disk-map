@@ -44,17 +44,76 @@ jobs:
         if: matrix.arch == 'arm64'
         run: cargo test --workspace
 
+      - name: Prepare Apple signing & notarization
+        id: apple_sign
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            if [ -n "${APPLE_API_KEY_P8:-}" ]; then
+              KEY_PATH="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY}.p8"
+              if printf '%s' "$APPLE_API_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+                printf '%s\n' "$APPLE_API_KEY_P8" > "$KEY_PATH"
+              else
+                printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$KEY_PATH"
+              fi
+              chmod 600 "$KEY_PATH"
+              echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+            fi
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Apple Developer ID secrets not configured; building unsigned archive."
+          fi
+
+      - name: Build macOS app
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles app
+
       - name: Build CLI
         run: cargo build --release --target ${{ matrix.target }} -p disk-map-cli
 
-      - name: Build macOS app
-        run: pnpm tauri build --target ${{ matrix.target }} --bundles app
+      - name: Sign standalone CLI (when Developer ID is configured)
+        if: steps.apple_sign.outputs.enabled == 'true'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/cli-signing.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          CERT_PATH="${RUNNER_TEMP}/cert.p12"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          codesign --force --options runtime --timestamp \
+            --sign "$APPLE_SIGNING_IDENTITY" \
+            "target/${{ matrix.target }}/release/disk-map"
+          codesign --verify --strict "target/${{ matrix.target }}/release/disk-map"
+          rm -f "$CERT_PATH"
 
       - name: Package release assets
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME:-v0.1.0}"
+          TAG="${GITHUB_REF_NAME:-v0.0.0}"
           mkdir -p release-assets
           ditto -c -k --sequesterRsrc --keepParent \
             "target/${{ matrix.target }}/release/bundle/macos/Disk Map.app" \
@@ -62,9 +121,123 @@ jobs:
           tar -czf "release-assets/disk-map-cli-${TAG}-macos-${{ matrix.arch }}.tar.gz" \
             -C "target/${{ matrix.target }}/release" disk-map
 
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ matrix.arch }}
+          path: release-assets/*
+
+  publish-release:
+    needs: build-macos
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          shasum -a 256 Disk-Map-*.app.zip disk-map-cli-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Upload to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
           generate_release_notes: true
+
+      - name: Update Homebrew tap (fancive/homebrew-tap)
+        if: secrets.HOMEBREW_TAP_TOKEN != ''
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          IS_SIGNED: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_SIGNING_IDENTITY != '' }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          APP_ARM64_SHA=$(shasum -a 256 "release-assets/Disk-Map-${TAG}-macos-arm64.app.zip" | awk '{print $1}')
+          APP_X64_SHA=$(shasum -a 256 "release-assets/Disk-Map-${TAG}-macos-x64.app.zip" | awk '{print $1}')
+          CLI_ARM64_SHA=$(shasum -a 256 "release-assets/disk-map-cli-${TAG}-macos-arm64.tar.gz" | awk '{print $1}')
+          CLI_X64_SHA=$(shasum -a 256 "release-assets/disk-map-cli-${TAG}-macos-x64.tar.gz" | awk '{print $1}')
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/fancive/homebrew-tap.git" tap
+          cd tap
+          mkdir -p Casks Formula
+
+          if [ "$IS_SIGNED" = "true" ]; then
+            CAVEATS_BLOCK=""
+          else
+            CAVEATS_BLOCK='
+  caveats <<~EOS
+    This build is currently unsigned. If macOS reports it cannot be opened, run:
+      xattr -cr "/Applications/Disk Map.app"
+  EOS'
+          fi
+
+          cat > Casks/disk-map.rb <<EOF
+cask "disk-map" do
+  arch arm: "arm64", intel: "x64"
+
+  version "${VERSION}"
+  sha256 arm:   "${APP_ARM64_SHA}",
+         intel: "${APP_X64_SHA}"
+
+  url "https://github.com/fancive/disk-map/releases/download/v#{version}/Disk-Map-v#{version}-macos-#{arch}.app.zip"
+  name "Disk Map"
+  desc "Fast macOS disk space map with full and FSEvents incremental scanning"
+  homepage "https://github.com/fancive/disk-map"
+
+  depends_on macos: ">= :monterey"
+
+  app "Disk Map.app"
+
+  zap trash: [
+    "~/Library/Caches/com.fancive.disk-map",
+    "~/Library/Caches/disk-map",
+    "~/Library/Preferences/com.fancive.disk-map.plist",
+  ]${CAVEATS_BLOCK}
+end
+EOF
+
+          cat > Formula/disk-map.rb <<EOF
+class DiskMap < Formula
+  desc "Fast macOS full + FSEvents incremental disk space scanner CLI"
+  homepage "https://github.com/fancive/disk-map"
+  version "${VERSION}"
+  license "MIT"
+
+  on_macos do
+    if Hardware::CPU.arm?
+      url "https://github.com/fancive/disk-map/releases/download/v${VERSION}/disk-map-cli-v${VERSION}-macos-arm64.tar.gz"
+      sha256 "${CLI_ARM64_SHA}"
+    else
+      url "https://github.com/fancive/disk-map/releases/download/v${VERSION}/disk-map-cli-v${VERSION}-macos-x64.tar.gz"
+      sha256 "${CLI_X64_SHA}"
+    end
+  end
+
+  def install
+    bin.install "disk-map"
+  end
+
+  test do
+    assert_match "disk-map", shell_output("#{bin}/disk-map --help")
+  end
+end
+EOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/disk-map.rb Formula/disk-map.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: bump disk-map to ${TAG}"
+            git push origin HEAD:main
+          fi

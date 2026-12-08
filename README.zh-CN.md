@@ -38,7 +38,17 @@
 
 ## 安装
 
-可直接前往 [GitHub Releases](https://github.com/fancive/disk-map/releases) 下载 macOS 应用或命令行预编译包，或从源码构建（需要 macOS、Rust、Node.js 20+ 与 `pnpm`）：
+### Homebrew（推荐）
+
+```bash
+# macOS 桌面应用
+brew install --cask fancive/tap/disk-map
+
+# 独立命令行工具
+brew install fancive/tap/disk-map
+```
+
+也可以直接前往 [GitHub Releases](https://github.com/fancive/disk-map/releases) 下载预编译包，或从源码构建（需要 macOS、Rust、Node.js 20+ 与 `pnpm`）：
 
 ```bash
 pnpm install
