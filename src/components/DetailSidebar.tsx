@@ -8,6 +8,8 @@ interface DetailSidebarProps {
   selected: TreemapNodeView;
   rootPath: string;
   culprits: DeepCulprit[];
+  datalessFileCount?: number;
+  isQueued?: boolean;
   refreshingDir: boolean;
   expandingDir?: boolean;
   onDrillDown: (node: TreemapNodeView) => void;
@@ -16,6 +18,10 @@ interface DetailSidebarProps {
   onRefreshDir: (path: string) => void;
   onExpandDirectory: (nodeId: number) => void;
   onReveal: (path: string) => void;
+  onOpenInTerminal: (path: string) => void;
+  onQuickLook: (path: string) => void;
+  onToggleQueue: (node: TreemapNodeView) => void;
+  onViewAllInDetails?: () => void;
   onRequestTrash: (node: TreemapNodeView) => void;
 }
 
@@ -23,6 +29,8 @@ export function DetailSidebar({
   selected,
   rootPath,
   culprits,
+  datalessFileCount = 0,
+  isQueued = false,
   refreshingDir,
   expandingDir = false,
   onDrillDown,
@@ -31,6 +39,10 @@ export function DetailSidebar({
   onRefreshDir,
   onExpandDirectory,
   onReveal,
+  onOpenInTerminal,
+  onQuickLook,
+  onToggleQueue,
+  onViewAllInDetails,
   onRequestTrash,
 }: DetailSidebarProps) {
   const { locale, messages } = useI18n();
@@ -38,11 +50,11 @@ export function DetailSidebar({
   const [copied, setCopied] = useState(false);
 
   const isDirectory = selected.kind === "directory" && selected.node_id !== null;
-  const isSummary = selected.kind === "summary";
+  const isSummary = selected.kind === "summary" || Boolean(selected.summary_kind);
   const isRoot = selected.path === rootPath;
   const canTrash = !isSummary && !isRoot;
   const displayName = localizeNodeName(selected, messages);
-  const purpose = isSummary ? null : classifyPathPurpose(selected.path);
+  const purpose = isSummary ? null : (selected.purpose ?? classifyPathPurpose(selected.path));
 
   async function handleCopyPath() {
     try {
@@ -178,6 +190,58 @@ export function DetailSidebar({
         )}
       </div>
 
+      {!isSummary && (
+        <div className="sidebar-quick-actions">
+          <button
+            type="button"
+            className="sidebar-action-chip"
+            onClick={() => onQuickLook(selected.path)}
+            title={`${messages.sidebar.quickLook} (Space)`}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+            <span>{messages.sidebar.quickLook}</span>
+          </button>
+
+          <button
+            type="button"
+            className="sidebar-action-chip"
+            onClick={() => onOpenInTerminal(selected.path)}
+            title={messages.sidebar.openInTerminal}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <polyline points="4 17 10 11 4 5" />
+              <line x1="12" y1="19" x2="20" y2="19" />
+            </svg>
+            <span>{messages.sidebar.openInTerminal}</span>
+          </button>
+
+          {canTrash && (
+            <button
+              type="button"
+              className={`sidebar-action-chip ${isQueued ? "queued" : ""}`}
+              onClick={() => onToggleQueue(selected)}
+            >
+              <span>{isQueued ? messages.sidebar.inQueue : messages.sidebar.addToQueue}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {isSummary && onViewAllInDetails && (
+        <div className="sidebar-aggregated-action">
+          <button
+            type="button"
+            className="btn-expand-aggregated"
+            onClick={onViewAllInDetails}
+          >
+            <span>{messages.sidebar.viewAllInDetails}</span>
+          </button>
+        </div>
+      )}
+
       {selected.aggregated && selected.node_id !== null && (
         <div className="sidebar-aggregated-action">
           <button
@@ -252,6 +316,12 @@ export function DetailSidebar({
                 </div>
               )}
             </dl>
+
+            {datalessFileCount > 0 && (
+              <div className="sidebar-dataless-note">
+                {messages.sidebar.datalessNote(formatCount(datalessFileCount, locale))}
+              </div>
+            )}
 
             {selected.children.length > 0 && (
               <div className="top-children">

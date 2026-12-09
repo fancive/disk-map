@@ -80,5 +80,23 @@ describe("i18n message dictionaries", () => {
     expect(
       localizeNodeName({ kind: "file", name: "archive.tar.gz", dir_count: 0 }, zhCNMessages),
     ).toBe("archive.tar.gz");
+    expect(
+      localizeNodeName(
+        { kind: "summary", name: "anything", dir_count: 0, summary_kind: "git" },
+        zhCNMessages,
+      ),
+    ).toBe(zhCNMessages.summary.git);
+    expect(
+      localizeNodeName(
+        { kind: "summary", name: "anything", dir_count: 0, summary_kind: "other_items" },
+        enMessages,
+      ),
+    ).toBe(enMessages.summary.otherItems);
+    expect(
+      localizeNodeName(
+        { kind: "summary", name: "anything", dir_count: 9, summary_kind: "loose_files" },
+        zhCNMessages,
+      ),
+    ).toBe(zhCNMessages.summary.looseFiles);
   });
 });

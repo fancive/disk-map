@@ -32,11 +32,20 @@ export function detectInitialLocale(): Locale {
 }
 
 export function localizeNodeName(
-  node: Pick<TreemapNodeView, "kind" | "name" | "dir_count" | "aggregated">,
+  node: Pick<TreemapNodeView, "kind" | "name" | "dir_count" | "aggregated" | "summary_kind">,
   messages: Messages,
 ): string {
   if (node.kind === "directory" && node.aggregated) {
     return `${node.name} · ${messages.summary.suffix}`;
+  }
+  if (node.summary_kind === "git") {
+    return messages.summary.git;
+  }
+  if (node.summary_kind === "other_items") {
+    return messages.summary.otherItems;
+  }
+  if (node.summary_kind === "loose_files") {
+    return messages.summary.looseFiles;
   }
   if (node.kind === "summary") {
     if (node.name.startsWith(".git")) {

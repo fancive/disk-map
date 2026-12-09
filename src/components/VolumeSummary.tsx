@@ -119,6 +119,26 @@ export function VolumeSummary({ volume, onOpenUnlocated }: VolumeSummaryProps) {
             </div>
           );
         })}
+
+        {(volume.purgeable_bytes > 0 || (volume.scanned_overcount_bytes ?? 0) > 0) && (
+          <div className="volume-notes">
+            {volume.purgeable_bytes > 0 && (
+              <span
+                className="volume-purgeable-pill"
+                title={messages.volume.purgeableHint}
+              >
+                {messages.volume.purgeablePill(formatBytes(volume.purgeable_bytes))}
+              </span>
+            )}
+            {(volume.scanned_overcount_bytes ?? 0) > 0 && (
+              <span className="volume-overcount-note">
+                {messages.volume.overcountNote(
+                  formatBytes(volume.scanned_overcount_bytes ?? 0),
+                )}
+              </span>
+            )}
+          </div>
+        )}
       </div>
     </section>
   );

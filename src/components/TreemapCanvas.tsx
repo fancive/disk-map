@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { localizeNodeName, useI18n, type Messages } from "../i18n";
 import type { ResolvedTheme } from "../theme";
-import type { TreemapNodeView } from "../types";
+import type { PathPurpose, TreemapColorMode, TreemapNodeView } from "../types";
 import { formatBytes, formatCount, formatPercent } from "../utils/format";
+import { classifyPathPurpose } from "../utils/purpose";
 import { buildNestedTreemapLayout, hitTestLayout, type LayoutBox } from "../utils/squarify";
 
 interface TreemapCanvasProps {
@@ -10,6 +11,8 @@ interface TreemapCanvasProps {
   maxDepth: number;
   selectedKey: string | null;
   resolvedTheme: ResolvedTheme;
+  colorMode?: TreemapColorMode;
+  growthByNodeId?: Map<number, number>;
   scanning?: boolean;
   onSelect: (node: TreemapNodeView) => void;
   onDrillDown: (node: TreemapNodeView) => void;
@@ -164,6 +167,220 @@ const DARK_UMBRELLA: UmbrellaStyle = {
   sub: "#ADA599",
 };
 
+const LIGHT_PURPOSE_PALETTE: Record<PathPurpose, PaletteFamily> = {
+  rebuildable_cache: {
+    shades: ["#D3E1CE", "#C4D6BE", "#B4CBAD", "#A4BF9C"],
+    border: "#F8F6F1",
+    text: "#1B2619",
+    sub: "#3F533B",
+  },
+  build_output: {
+    shades: ["#CBE0DC", "#B8D4CF", "#A5C8C2", "#93BCB5"],
+    border: "#F8F6F1",
+    text: "#182624",
+    sub: "#38524E",
+  },
+  model_weights: {
+    shades: ["#EADCB8", "#E0CE9E", "#D6C086", "#CBB26F"],
+    border: "#F8F6F1",
+    text: "#2A2112",
+    sub: "#5B4A2A",
+  },
+  app_data: {
+    shades: ["#E5CEC5", "#DBBEB2", "#D0AD9F", "#C59C8C"],
+    border: "#F8F6F1",
+    text: "#2A1E1A",
+    sub: "#594139",
+  },
+  general: {
+    shades: ["#E0DCD4", "#D5D0C6", "#CAC4B9", "#BEB8AC"],
+    border: "#F8F6F1",
+    text: "#24211E",
+    sub: "#544F48",
+  },
+};
+
+const DARK_PURPOSE_PALETTE: Record<PathPurpose, PaletteFamily> = {
+  rebuildable_cache: {
+    shades: ["#263625", "#2E422C", "#364E34", "#3F5B3C"],
+    border: "#1B1916",
+    text: "#F2EDE6",
+    sub: "#C1CBBF",
+  },
+  build_output: {
+    shades: ["#213634", "#28413F", "#304D4A", "#385A56"],
+    border: "#1B1916",
+    text: "#F2EDE6",
+    sub: "#BACBC9",
+  },
+  model_weights: {
+    shades: ["#3E331F", "#4B3D25", "#58482B", "#665332"],
+    border: "#1B1916",
+    text: "#F4EFE7",
+    sub: "#D3C6B0",
+  },
+  app_data: {
+    shades: ["#3F2C27", "#4B352F", "#573E37", "#644840"],
+    border: "#1B1916",
+    text: "#F4EFE7",
+    sub: "#D1BFB9",
+  },
+  general: {
+    shades: ["#2D2B27", "#35322E", "#3E3A35", "#47433D"],
+    border: "#1B1916",
+    text: "#EDE8E0",
+    sub: "#B5AEA3",
+  },
+};
+
+type AgeBucket = "recent" | "warm" | "cool" | "cold";
+
+const LIGHT_AGE_PALETTE: Record<AgeBucket, PaletteFamily> = {
+  recent: {
+    shades: ["#E9D6B1", "#E0C798", "#D6B880", "#CCA968"],
+    border: "#F8F6F1",
+    text: "#2A2011",
+    sub: "#5A4728",
+  },
+  warm: {
+    shades: ["#E4DEC8", "#DBD3B7", "#D1C7A5", "#C7BC94"],
+    border: "#F8F6F1",
+    text: "#252218",
+    sub: "#524C37",
+  },
+  cool: {
+    shades: ["#CFD9E1", "#BFCDD8", "#AFC1CF", "#9FB4C5"],
+    border: "#F8F6F1",
+    text: "#1B232B",
+    sub: "#3F4F5E",
+  },
+  cold: {
+    shades: ["#C2CCD5", "#B1BFC9", "#A0B1BD", "#8FA3B1"],
+    border: "#F8F6F1",
+    text: "#182129",
+    sub: "#3A4956",
+  },
+};
+
+const DARK_AGE_PALETTE: Record<AgeBucket, PaletteFamily> = {
+  recent: {
+    shades: ["#42341F", "#4F3E25", "#5D492C", "#6B5433"],
+    border: "#1B1916",
+    text: "#F5EFE6",
+    sub: "#D4C6B1",
+  },
+  warm: {
+    shades: ["#393527", "#433F2E", "#4E4936", "#59533E"],
+    border: "#1B1916",
+    text: "#F2EDE6",
+    sub: "#C7C0B0",
+  },
+  cool: {
+    shades: ["#27333D", "#2E3D49", "#364856", "#3F5363"],
+    border: "#1B1916",
+    text: "#F2EDE6",
+    sub: "#BAC5CF",
+  },
+  cold: {
+    shades: ["#212B35", "#273440", "#2F3E4C", "#374858"],
+    border: "#1B1916",
+    text: "#EFEAE2",
+    sub: "#B0BDC8",
+  },
+};
+
+type GrowthBucket = "growHigh" | "growMid" | "growLow" | "shrunk" | "neutral";
+
+const LIGHT_GROWTH_PALETTE: Record<GrowthBucket, PaletteFamily> = {
+  growHigh: {
+    shades: ["#E5B2A0", "#DC9F8B", "#D38C76", "#C97A62"],
+    border: "#F8F6F1",
+    text: "#2A1813",
+    sub: "#5B3429",
+  },
+  growMid: {
+    shades: ["#EAC9B7", "#E2B9A3", "#D9A88F", "#D0987B"],
+    border: "#F8F6F1",
+    text: "#2A1D16",
+    sub: "#5C4032",
+  },
+  growLow: {
+    shades: ["#ECDCBE", "#E4CFA9", "#DBC295", "#D2B581"],
+    border: "#F8F6F1",
+    text: "#282114",
+    sub: "#57492E",
+  },
+  shrunk: {
+    shades: ["#D1E1CF", "#C0D6BD", "#AFCBAC", "#9EC09B"],
+    border: "#F8F6F1",
+    text: "#192618",
+    sub: "#3B5439",
+  },
+  neutral: {
+    shades: ["#E4E0D8", "#DAD5CC", "#CFCAC0", "#C5BFB4"],
+    border: "#F8F6F1",
+    text: "#262320",
+    sub: "#5B554E",
+  },
+};
+
+const DARK_GROWTH_PALETTE: Record<GrowthBucket, PaletteFamily> = {
+  growHigh: {
+    shades: ["#542E24", "#62352A", "#713E31", "#804738"],
+    border: "#1B1916",
+    text: "#F8F1EA",
+    sub: "#E0C3B9",
+  },
+  growMid: {
+    shades: ["#452F25", "#51382C", "#5E4133", "#6B4B3B"],
+    border: "#1B1916",
+    text: "#F6EFE8",
+    sub: "#D6C1B6",
+  },
+  growLow: {
+    shades: ["#3E3422", "#493D28", "#55472F", "#615136"],
+    border: "#1B1916",
+    text: "#F4EFE6",
+    sub: "#CEC3AF",
+  },
+  shrunk: {
+    shades: ["#243625", "#2B412D", "#334D35", "#3B593D"],
+    border: "#1B1916",
+    text: "#F1ECE5",
+    sub: "#BCCEBD",
+  },
+  neutral: {
+    shades: ["#2A2825", "#322F2B", "#3A3732", "#433F3A"],
+    border: "#1B1916",
+    text: "#E8E3DB",
+    sub: "#A8A196",
+  },
+};
+
+function resolveAgeBucket(mtimeSecs: number, nowSecs: number): AgeBucket {
+  if (!mtimeSecs || mtimeSecs <= 0) return "cold";
+  const ageDays = Math.max(0, (nowSecs - mtimeSecs) / 86400);
+  if (ageDays <= 7) return "recent";
+  if (ageDays <= 90) return "warm";
+  if (ageDays <= 365) return "cool";
+  return "cold";
+}
+
+function resolveGrowthBucket(
+  node: TreemapNodeView,
+  growthByNodeId: Map<number, number> | undefined,
+  maxPositiveDelta: number,
+): GrowthBucket {
+  if (!growthByNodeId || node.node_id === null) return "neutral";
+  const delta = growthByNodeId.get(node.node_id);
+  if (delta === undefined || delta === 0) return "neutral";
+  if (delta < 0) return "shrunk";
+  const ratio = maxPositiveDelta > 0 ? delta / maxPositiveDelta : 1;
+  if (ratio >= 0.45) return "growHigh";
+  if (ratio >= 0.15) return "growMid";
+  return "growLow";
+}
+
 const FONT_STACK = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif';
 
 export function TreemapCanvas({
@@ -171,6 +388,8 @@ export function TreemapCanvas({
   maxDepth,
   selectedKey,
   resolvedTheme,
+  colorMode = "branch",
+  growthByNodeId,
   scanning = false,
   onSelect,
   onDrillDown,
@@ -213,6 +432,15 @@ export function TreemapCanvas({
   const orderedBoxes = useMemo(() => [...boxes].sort((a, b) => a.depth - b.depth), [boxes]);
   const hoveredKey = hoveredBox?.node.key ?? null;
 
+  const maxPositiveGrowth = useMemo(() => {
+    if (!growthByNodeId || growthByNodeId.size === 0) return 0;
+    let maxVal = 0;
+    for (const delta of growthByNodeId.values()) {
+      if (delta > maxVal) maxVal = delta;
+    }
+    return maxVal;
+  }, [growthByNodeId]);
+
   // Static base layer: background, rectangles, borders, and labels.
   useEffect(() => {
     const canvas = baseCanvasRef.current;
@@ -225,7 +453,11 @@ export function TreemapCanvas({
 
     const isDark = resolvedTheme === "dark";
     const activePalette = isDark ? DARK_PALETTE : LIGHT_PALETTE;
+    const purposePalette = isDark ? DARK_PURPOSE_PALETTE : LIGHT_PURPOSE_PALETTE;
+    const agePalette = isDark ? DARK_AGE_PALETTE : LIGHT_AGE_PALETTE;
+    const growthPalette = isDark ? DARK_GROWTH_PALETTE : LIGHT_GROWTH_PALETTE;
     const umbrellaStyle = isDark ? DARK_UMBRELLA : LIGHT_UMBRELLA;
+    const nowSecs = Math.floor(Date.now() / 1000);
 
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -246,7 +478,22 @@ export function TreemapCanvas({
         border = umbrellaStyle.border;
         labelColors = umbrellaStyle;
       } else {
-        const palette = activePalette[box.colorIndex % activePalette.length];
+        let palette: PaletteFamily;
+        if (colorMode === "purpose") {
+          const purpose: PathPurpose =
+            box.node.kind === "summary"
+              ? "general"
+              : (box.node.purpose ?? classifyPathPurpose(box.node.path));
+          palette = purposePalette[purpose];
+        } else if (colorMode === "age") {
+          const bucket = resolveAgeBucket(box.node.mtime_secs, nowSecs);
+          palette = agePalette[bucket];
+        } else if (colorMode === "growth") {
+          const bucket = resolveGrowthBucket(box.node, growthByNodeId, maxPositiveGrowth);
+          palette = growthPalette[bucket];
+        } else {
+          palette = activePalette[box.colorIndex % activePalette.length];
+        }
         const shadeIdx = box.isContainer
           ? Math.max(0, Math.min(box.depth - 1, palette.shades.length - 2))
           : Math.max(1, Math.min(box.depth, palette.shades.length - 1));
@@ -338,7 +585,7 @@ export function TreemapCanvas({
     }
 
     ctx.restore();
-  }, [orderedBoxes, messages, resolvedTheme, size.width, size.height]);
+  }, [orderedBoxes, messages, resolvedTheme, colorMode, growthByNodeId, maxPositiveGrowth, size.width, size.height]);
 
   // Interactive overlay layer: hover tint and selected frame only.
   useEffect(() => {
@@ -455,6 +702,14 @@ export function TreemapCanvas({
           {hoveredBox && (() => {
             const folded = hoveredBox.node.folded_segments;
             const isFolded = Boolean(folded && folded.length > 1);
+            const growthDelta =
+              colorMode === "growth" && hoveredBox.node.node_id !== null
+                ? growthByNodeId?.get(hoveredBox.node.node_id)
+                : undefined;
+            const hoveredPurpose =
+              colorMode === "purpose" && hoveredBox.node.kind !== "summary"
+                ? (hoveredBox.node.purpose ?? classifyPathPurpose(hoveredBox.node.path))
+                : null;
             return (
               <div ref={tooltipRef} className="treemap-tooltip">
                 <div className="tooltip-name">
@@ -484,6 +739,18 @@ export function TreemapCanvas({
                     )}
                   </span>
                 </div>
+                {hoveredPurpose && (
+                  <div className="tooltip-folded">
+                    {messages.purpose[hoveredPurpose].label}
+                  </div>
+                )}
+                {growthDelta !== undefined && growthDelta !== 0 && (
+                  <div className="tooltip-folded">
+                    {messages.treemap.growthTooltip(
+                      `${growthDelta > 0 ? "+" : "-"}${formatBytes(Math.abs(growthDelta))}`,
+                    )}
+                  </div>
+                )}
                 {isFolded && folded && (
                   <div className="tooltip-folded">
                     {messages.treemap.foldedHint(folded.length, hoveredBox.node.path)}

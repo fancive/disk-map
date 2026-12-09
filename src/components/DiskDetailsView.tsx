@@ -6,11 +6,17 @@ import { formatBytes, formatCount, formatPercent, formatTimestamp } from "../uti
 interface DiskDetailsViewProps {
   directRows: DiskRowItem[];
   largestFiles: DiskRowItem[];
+  totalDirectRows?: number;
+  totalLargestFiles?: number;
   ledger?: PhysicalLedger | null;
   scannedBytes: number;
+  queuedPaths?: Set<string>;
   onDrillDown: (nodeId: number) => void;
+  onLocateRow?: (item: DiskRowItem) => void;
+  onToggleQueue?: (item: DiskRowItem) => void;
   onReveal: (path: string) => void;
   onRequestTrash: (item: DiskRowItem) => void;
+  onContextMenuRow?: (item: DiskRowItem, clientX: number, clientY: number) => void;
 }
 
 const VOLUME_PALETTE = [
@@ -39,18 +45,43 @@ function pickVolumeColor(
   return VOLUME_PALETTE[index % VOLUME_PALETTE.length];
 }
 
+const READ_ONLY_SNAPSHOT_CMD = "tmutil listlocalsnapshots /";
+
 export function DiskDetailsView({
   directRows,
   largestFiles,
+  totalDirectRows,
+  totalLargestFiles,
   ledger,
   scannedBytes,
+  queuedPaths,
   onDrillDown,
+  onLocateRow,
+  onToggleQueue,
   onReveal,
   onRequestTrash,
+  onContextMenuRow,
 }: DiskDetailsViewProps) {
   const { locale, messages } = useI18n();
   const [mode, setMode] = useState<"children" | "files" | "ledger">("children");
+  const [copiedCmd, setCopiedCmd] = useState(false);
   const rows = mode === "children" ? directRows : largestFiles;
+  const totalCount =
+    mode === "children"
+      ? (totalDirectRows ?? directRows.length)
+      : (totalLargestFiles ?? largestFiles.length);
+  const isTruncated = mode !== "ledger" && totalCount > rows.length;
+  const localSnapshots = ledger?.local_snapshots ?? [];
+
+  async function handleCopyDiagCommand() {
+    try {
+      await navigator.clipboard.writeText(READ_ONLY_SNAPSHOT_CMD);
+      setCopiedCmd(true);
+      setTimeout(() => setCopiedCmd(false), 1600);
+    } catch {
+      // Ignore clipboard failures in restricted environments.
+    }
+  }
 
   return (
     <section className="details-panel">
@@ -249,88 +280,185 @@ export function DiskDetailsView({
                   </>
                 )}
               </div>
+
+              <div className="ledger-snapshots">
+                <div className="ledger-snapshots-header">
+                  <h4 className="ledger-snapshots-title">
+                    {messages.details.ledger.snapshotsTitle}
+                  </h4>
+                  <div className="ledger-diag-cmd">
+                    <span className="ledger-diag-label">
+                      {messages.details.ledger.snapshotDiagLabel}
+                    </span>
+                    <code>{READ_ONLY_SNAPSHOT_CMD}</code>
+                    <button
+                      type="button"
+                      className="table-action-btn"
+                      onClick={handleCopyDiagCommand}
+                    >
+                      {copiedCmd
+                        ? messages.details.ledger.copiedCommand
+                        : messages.details.ledger.copyCommand}
+                    </button>
+                  </div>
+                </div>
+
+                {localSnapshots.length === 0 ? (
+                  <div className="ledger-snapshots-empty">
+                    {messages.details.ledger.snapshotsEmpty}
+                  </div>
+                ) : (
+                  <table className="disk-table snapshots-table">
+                    <thead>
+                      <tr>
+                        <th>{messages.details.ledger.snapshotName}</th>
+                        <th>{messages.details.ledger.snapshotDate}</th>
+                        <th className="col-num">{messages.details.ledger.snapshotPurgeable}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {localSnapshots.map((snap) => (
+                        <tr key={`${snap.name}-${snap.xid}`}>
+                          <td className="snapshot-name-cell" title={snap.name}>
+                            {snap.name}
+                          </td>
+                          <td className="muted-cell">{snap.date || "-"}</td>
+                          <td className="col-num">
+                            {snap.purgeable
+                              ? messages.details.ledger.purgeableYes
+                              : messages.details.ledger.purgeableNo}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
             </div>
           )}
         </div>
       ) : (
-        <div className="table-scroll">
-          <table className="disk-table">
-            <thead>
-              <tr>
-                <th>{messages.details.columns.nameAndPath}</th>
-                <th className="col-num">{messages.details.columns.size}</th>
-                <th className="col-bar">{messages.details.columns.share}</th>
-                <th className="col-num">{messages.details.columns.files}</th>
-                <th className="col-num">{messages.details.columns.modified}</th>
-                <th className="col-actions">{messages.details.columns.actions}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((row) => {
-                const displayName = localizeNodeName(row, messages);
-                return (
-                  <tr key={row.key}>
-                    <td>
-                      <div className="row-name-cell">
-                        {row.kind === "directory" && row.node_id !== null ? (
+        <>
+          {isTruncated && (
+            <div className="details-truncation-banner" role="status">
+              {messages.details.truncationBanner(
+                formatCount(rows.length, locale),
+                formatCount(totalCount, locale),
+              )}
+            </div>
+          )}
+          <div className="table-scroll">
+            <table className="disk-table">
+              <thead>
+                <tr>
+                  <th>{messages.details.columns.nameAndPath}</th>
+                  <th className="col-num">{messages.details.columns.size}</th>
+                  <th className="col-bar">{messages.details.columns.share}</th>
+                  <th className="col-num">{messages.details.columns.files}</th>
+                  <th className="col-num">{messages.details.columns.modified}</th>
+                  <th className="col-actions">{messages.details.columns.actions}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row) => {
+                  const displayName = localizeNodeName(row, messages);
+                  const isSummary = row.kind === "summary";
+                  const isQueued = Boolean(queuedPaths?.has(row.path));
+                  return (
+                    <tr
+                      key={row.key}
+                      onContextMenu={(e) => {
+                        if (!onContextMenuRow) return;
+                        e.preventDefault();
+                        onContextMenuRow(row, e.clientX, e.clientY);
+                      }}
+                    >
+                      <td>
+                        <div className="row-name-cell">
+                          {row.kind === "directory" && row.node_id !== null ? (
+                            <button
+                              type="button"
+                              className="row-link"
+                              onClick={() => onDrillDown(row.node_id!)}
+                            >
+                              {displayName}
+                            </button>
+                          ) : (
+                            <span className="row-filename">{displayName}</span>
+                          )}
+                          <span className="row-subpath" title={row.path}>
+                            {row.path}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="col-num">{formatBytes(row.allocated_bytes)}</td>
+                      <td className="col-bar">
+                        <div className="share-bar-wrap">
+                          <div className="share-bar-track">
+                            <div
+                              className="share-bar-fill"
+                              style={{ width: `${Math.min(100, Math.max(1, row.share_pct))}%` }}
+                            />
+                          </div>
+                          <span className="share-bar-pct">{row.share_pct.toFixed(1)}%</span>
+                        </div>
+                      </td>
+                      <td className="col-num">{formatCount(row.file_count, locale)}</td>
+                      <td className="col-num">{formatTimestamp(row.mtime_secs)}</td>
+                      <td className="col-actions">
+                        {onLocateRow && !isSummary && (
                           <button
                             type="button"
-                            className="row-link"
-                            onClick={() => onDrillDown(row.node_id!)}
+                            className="table-action-btn"
+                            onClick={() => onLocateRow(row)}
                           >
-                            {displayName}
+                            {messages.details.actionLocate}
                           </button>
-                        ) : (
-                          <span className="row-filename">{displayName}</span>
                         )}
-                        <span className="row-subpath" title={row.path}>
-                          {row.path}
-                        </span>
-                      </div>
-                    </td>
-                    <td className="col-num">{formatBytes(row.allocated_bytes)}</td>
-                    <td className="col-bar">
-                      <div className="share-bar-wrap">
-                        <div className="share-bar-track">
-                          <div
-                            className="share-bar-fill"
-                            style={{ width: `${Math.min(100, Math.max(1, row.share_pct))}%` }}
-                          />
-                        </div>
-                        <span className="share-bar-pct">{row.share_pct.toFixed(1)}%</span>
-                      </div>
-                    </td>
-                    <td className="col-num">{formatCount(row.file_count, locale)}</td>
-                    <td className="col-num">{formatTimestamp(row.mtime_secs)}</td>
-                    <td className="col-actions">
-                      <button
-                        type="button"
-                        className="table-action-btn"
-                        onClick={() => onReveal(row.path)}
-                      >
-                        {messages.details.actionFinder}
-                      </button>
-                      <button
-                        type="button"
-                        className="table-action-btn danger"
-                        onClick={() => onRequestTrash(row)}
-                      >
-                        {messages.details.actionTrash}
-                      </button>
+                        {onToggleQueue && !isSummary && (
+                          <button
+                            type="button"
+                            className={`table-action-btn ${isQueued ? "queued" : ""}`}
+                            onClick={() => onToggleQueue(row)}
+                          >
+                            {isQueued
+                              ? messages.details.actionQueued
+                              : messages.details.actionQueue}
+                          </button>
+                        )}
+                        {!isSummary && (
+                          <button
+                            type="button"
+                            className="table-action-btn"
+                            onClick={() => onReveal(row.path)}
+                          >
+                            {messages.details.actionFinder}
+                          </button>
+                        )}
+                        {!isSummary && (
+                          <button
+                            type="button"
+                            className="table-action-btn danger"
+                            onClick={() => onRequestTrash(row)}
+                          >
+                            {messages.details.actionTrash}
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+                {rows.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="table-empty">
+                      {messages.details.empty}
                     </td>
                   </tr>
-                );
-              })}
-              {rows.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="table-empty">
-                    {messages.details.empty}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
     </section>
   );

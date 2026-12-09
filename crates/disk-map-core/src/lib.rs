@@ -2,7 +2,9 @@ pub mod actions;
 pub mod compat;
 pub mod export;
 pub mod fsevents;
+pub mod history;
 pub mod incremental;
+pub mod insights;
 pub mod macos_scan;
 pub mod model;
 pub mod policy;
@@ -16,11 +18,17 @@ pub use actions::{
 };
 pub use compat::export_disk_audit_compat;
 pub use export::render_offline_html;
+pub use history::{
+    compute_snapshot_diff, list_history_baselines, load_history_baseline,
+    maybe_record_history_baseline, pin_history_baseline, DiffEntry, HistoryBaseline,
+    HistoryBaselineMeta, HistoryDirRecord, MovedDirEntry, SnapshotDiff,
+};
 pub use incremental::{
     apply_path_removed, expand_node_subtree, refresh_subtree, run_full_scan,
     run_full_scan_with_live, run_incremental_scan, run_incremental_scan_with_live,
     MAX_FULL_AGE_SECS,
 };
+pub use insights::{collect_cleanup_insights, CleanupInsights, InsightGroup, InsightItem};
 pub use macos_scan::{
     build_live_view_payload, fast_sum_subtree, scan_full, scan_full_with_live, FastSubtreeSummary,
     LiveScanPreview, LiveTopEntry, ScanOptions, ShardedInodeSet,

@@ -1,15 +1,22 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
   AccessError,
+  BatchTrashResult,
   BreadcrumbItem,
+  CleanupInsights,
   DeepCulprit,
   ExcludedEntry,
+  HistoryBaselineMeta,
+  MenuAction,
+  MountedVolume,
   PhysicalLedger,
   ScanProgress,
   ScanStartedEvent,
   SearchResult,
+  SnapshotDiff,
   TaggedScanEvent,
   TrashPreflight,
   TreemapNodeView,
@@ -168,9 +175,148 @@ export async function trashPath(
   maxDepth: number,
 ): Promise<ViewPayload> {
   if (!isTauriRuntime()) {
+    const target = findDemoNodeByPath(DEMO_TREE, path);
+    if (target) {
+      demoTrashBytes += target.allocated_bytes;
+    }
     return buildBrowserDemoPayload(currentNodeId, maxDepth, "subtree_refresh");
   }
   return invoke<ViewPayload>("trash_path", { path, currentNodeId, maxDepth });
+}
+
+export async function listVolumes(): Promise<MountedVolume[]> {
+  if (!isTauriRuntime()) {
+    return DEMO_VOLUMES;
+  }
+  return invoke<MountedVolume[]>("list_volumes");
+}
+
+export async function getCleanupInsights(): Promise<CleanupInsights> {
+  if (!isTauriRuntime()) {
+    return buildDemoCleanupInsights();
+  }
+  return invoke<CleanupInsights>("get_cleanup_insights");
+}
+
+export async function listHistoryBaselines(): Promise<HistoryBaselineMeta[]> {
+  if (!isTauriRuntime()) {
+    return [...demoBaselines];
+  }
+  return invoke<HistoryBaselineMeta[]>("list_history_baselines");
+}
+
+export async function pinHistoryBaseline(label: string | null): Promise<HistoryBaselineMeta> {
+  if (!isTauriRuntime()) {
+    const meta: HistoryBaselineMeta = {
+      id: `demo-pin-${Date.now()}`,
+      root_path: DEMO_TREE.path,
+      captured_at_unix: Math.floor(Date.now() / 1000),
+      total_bytes: DEMO_TREE.allocated_bytes,
+      dir_count: DEMO_TREE.dir_count,
+      pinned: true,
+      label: label && label.trim().length > 0 ? label.trim() : null,
+    };
+    demoBaselines = [meta, ...demoBaselines];
+    return meta;
+  }
+  return invoke<HistoryBaselineMeta>("pin_history_baseline", { label });
+}
+
+export async function getSnapshotDiff(baselineId: string): Promise<SnapshotDiff> {
+  if (!isTauriRuntime()) {
+    return buildDemoSnapshotDiff(baselineId);
+  }
+  return invoke<SnapshotDiff>("get_snapshot_diff", { baselineId });
+}
+
+export async function inspectTrashBatch(paths: string[]): Promise<TrashPreflight[]> {
+  if (!isTauriRuntime()) {
+    return paths.map((p) => buildDemoTrashPreflight(p));
+  }
+  return invoke<TrashPreflight[]>("inspect_trash_batch", { paths });
+}
+
+export async function trashPathsBatch(
+  paths: string[],
+  currentNodeId: number,
+  maxDepth: number,
+): Promise<BatchTrashResult> {
+  if (!isTauriRuntime()) {
+    let trashed = 0;
+    for (const p of paths) {
+      const target = findDemoNodeByPath(DEMO_TREE, p);
+      trashed += target?.allocated_bytes ?? Math.round(128 * MB);
+    }
+    demoTrashBytes += trashed;
+    return {
+      view: buildBrowserDemoPayload(currentNodeId, maxDepth, "subtree_refresh"),
+      succeeded: [...paths],
+      failed: [],
+      trashed_bytes: trashed,
+      trash_total_bytes: demoTrashBytes,
+    };
+  }
+  return invoke<BatchTrashResult>("trash_paths_batch", { paths, currentNodeId, maxDepth });
+}
+
+export async function openInTerminal(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("open_in_terminal", { path });
+}
+
+export async function quickLook(path: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("quick_look", { path });
+}
+
+export async function openTrash(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("open_trash");
+}
+
+export async function getTrashBytes(): Promise<number> {
+  if (!isTauriRuntime()) {
+    return demoTrashBytes;
+  }
+  return invoke<number>("get_trash_bytes");
+}
+
+export async function subscribeMenuActions(
+  onAction: (action: MenuAction) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const unlisten = await listen<MenuAction>("disk-map://menu-action", (event) => {
+    if (typeof event.payload === "string") {
+      onAction(event.payload);
+    }
+  });
+  return () => {
+    unlisten();
+  };
+}
+
+export async function subscribeDragDrop(handlers: {
+  onHover?: (active: boolean) => void;
+  onDrop: (paths: string[]) => void;
+}): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const win = getCurrentWindow();
+  const unlisten = await win.onDragDropEvent((event) => {
+    const payload = event.payload;
+    if (payload.type === "enter" || payload.type === "over") {
+      handlers.onHover?.(true);
+    } else if (payload.type === "drop") {
+      handlers.onHover?.(false);
+      if (Array.isArray(payload.paths) && payload.paths.length > 0) {
+        handlers.onDrop(payload.paths);
+      }
+    } else {
+      handlers.onHover?.(false);
+    }
+  });
+  return () => {
+    unlisten();
+  };
 }
 
 export async function exportOfflineHtml(
@@ -305,7 +451,42 @@ const MB = 1_000_000;
 
 let demoIncludeCloud = false;
 let demoSummarizeSmall = true;
+let demoTrashBytes = Math.round(6.42 * GB);
 const demoExpandedNodeIds = new Set<number>();
+
+const DEMO_VOLUMES: MountedVolume[] = [
+  {
+    mount_point: "/System/Volumes/Data",
+    name: "Macintosh HD — Data",
+    device: "/dev/disk3s5",
+    fs_type: "apfs",
+    total_bytes: Math.round(500.28 * GB),
+    available_bytes: Math.round(22.55 * GB),
+    is_internal: true,
+    is_data_volume: true,
+  },
+];
+
+let demoBaselines: HistoryBaselineMeta[] = [
+  {
+    id: "demo-baseline-7d",
+    root_path: "/System/Volumes/Data/Users/dev/projects",
+    captured_at_unix: Math.floor(Date.now() / 1000) - 7 * 86400,
+    total_bytes: Math.round(54.2 * GB),
+    dir_count: 18_120,
+    pinned: true,
+    label: "Before Unity iOS release",
+  },
+  {
+    id: "demo-baseline-1d",
+    root_path: "/System/Volumes/Data/Users/dev/projects",
+    captured_at_unix: Math.floor(Date.now() / 1000) - 86400,
+    total_bytes: Math.round(58.8 * GB),
+    dir_count: 19_050,
+    pinned: false,
+    label: null,
+  },
+];
 
 function applyDemoOptions(includeCloud?: boolean, summarizeSmall?: boolean) {
   if (typeof includeCloud === "boolean") {
@@ -382,6 +563,20 @@ const DEMO_LEDGER: PhysicalLedger = {
           used_bytes: Math.round(2.24 * GB),
         },
       ],
+    },
+  ],
+  local_snapshots: [
+    {
+      name: "com.apple.TimeMachine.2026-12-08-180412.local",
+      xid: 9482104,
+      date: "2026-12-08 18:04:12",
+      purgeable: true,
+    },
+    {
+      name: "com.apple.os.update-4E2A91B0C7",
+      xid: 9461002,
+      date: "2026-12-05 09:15:00",
+      purgeable: false,
     },
   ],
 };
@@ -1278,7 +1473,8 @@ function buildBrowserDemoPayload(
       system_and_other_bytes: Math.round(51.82 * GB),
       system_reserved_bytes: Math.round(5.89 * GB),
       available_bytes: Math.round(22.55 * GB),
-      purgeable_bytes: 0,
+      purgeable_bytes: Math.round(8.35 * GB),
+      scanned_overcount_bytes: 0,
     },
     tree: prunedTree,
     direct_rows: current.children.map((c) => ({
@@ -1294,6 +1490,8 @@ function buildBrowserDemoPayload(
       mtime_secs: c.mtime_secs,
       complete: c.complete,
       aggregated: isDemoNodeAggregated(c),
+      purpose: c.purpose ?? classifyPathPurpose(c.path),
+      summary_kind: c.summary_kind ?? null,
     })),
     largest_files: [
       {
@@ -1308,6 +1506,7 @@ function buildBrowserDemoPayload(
         dir_count: 0,
         mtime_secs: 1796685000,
         complete: true,
+        purpose: "build_output",
       },
       {
         key: "file:10:Unity-7000.0.0a23.pkg",
@@ -1321,6 +1520,7 @@ function buildBrowserDemoPayload(
         dir_count: 0,
         mtime_secs: 1796420000,
         complete: true,
+        purpose: "general",
       },
       {
         key: "file:72:GameAssembly.o",
@@ -1334,6 +1534,7 @@ function buildBrowserDemoPayload(
         dir_count: 0,
         mtime_secs: 1796687000,
         complete: true,
+        purpose: "rebuildable_cache",
       },
     ],
     deep_culprits: buildDemoCulprits(current.node_id ?? 0, 6),
@@ -1350,5 +1551,246 @@ function buildBrowserDemoPayload(
       ? DEMO_EXCLUDED_PATHS.filter((entry) => entry.reason !== "cloud_sync")
       : DEMO_EXCLUDED_PATHS,
     ledger: DEMO_LEDGER,
+    dataless_file_count: 14,
+    total_direct_rows: current.children.length,
+    total_largest_files: 3,
+  };
+}
+
+function buildDemoCleanupInsights(): CleanupInsights {
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const cacheItems = [
+    {
+      key: "dir:72",
+      node_id: 72,
+      parent_node_id: 71,
+      name: "il2cpp_cache",
+      path: "/System/Volumes/Data/Users/dev/projects/Galaxy-on-Fire-2-Unity-Remake-2026/Library/Bee/artifacts/iOS/il2cpp_cache",
+      relative_path: "Galaxy-on-Fire-2-Unity-Remake-2026/Library/Bee/artifacts/iOS/il2cpp_cache",
+      kind: "directory" as const,
+      allocated_bytes: Math.round(4.95 * GB),
+      file_count: 8_420,
+      mtime_secs: nowSecs - 12 * 86400,
+      age_days: 12,
+      purpose: "rebuildable_cache" as const,
+    },
+    {
+      key: "dir:80",
+      node_id: 80,
+      parent_node_id: 8,
+      name: "ShaderCache",
+      path: "/System/Volumes/Data/Users/dev/projects/Galaxy-on-Fire-2-Unity-Remake-2026/Library/Artifacts/ShaderCache",
+      relative_path: "Galaxy-on-Fire-2-Unity-Remake-2026/Library/Artifacts/ShaderCache",
+      kind: "directory" as const,
+      allocated_bytes: Math.round(4.12 * GB),
+      file_count: 16_200,
+      mtime_secs: nowSecs - 48 * 86400,
+      age_days: 48,
+      purpose: "rebuildable_cache" as const,
+    },
+    {
+      key: "dir:44",
+      node_id: 44,
+      parent_node_id: 4,
+      name: "DerivedData",
+      path: "/System/Volumes/Data/Users/dev/projects/Galaxy-on-Fire-2-Unity-Remake-2026/Build/iOS/DerivedData",
+      relative_path: "Galaxy-on-Fire-2-Unity-Remake-2026/Build/iOS/DerivedData",
+      kind: "directory" as const,
+      allocated_bytes: Math.round(1.83 * GB),
+      file_count: 2_872,
+      mtime_secs: nowSecs - 115 * 86400,
+      age_days: 115,
+      purpose: "rebuildable_cache" as const,
+    },
+  ];
+  const buildItems = [
+    {
+      key: "dir:3",
+      node_id: 3,
+      parent_node_id: 2,
+      name: "IPA",
+      path: "/System/Volumes/Data/Users/dev/projects/Galaxy-on-Fire-2-Unity-Remake-2026/Build/IPA",
+      relative_path: "Galaxy-on-Fire-2-Unity-Remake-2026/Build/IPA",
+      kind: "directory" as const,
+      allocated_bytes: Math.round(6.73 * GB),
+      file_count: 32,
+      mtime_secs: nowSecs - 38 * 86400,
+      age_days: 38,
+      purpose: "build_output" as const,
+    },
+    {
+      key: "dir:17",
+      node_id: 17,
+      parent_node_id: 11,
+      name: "node_modules",
+      path: "/System/Volumes/Data/Users/dev/projects/smart-lab-cz/node_modules",
+      relative_path: "smart-lab-cz/node_modules",
+      kind: "directory" as const,
+      allocated_bytes: Math.round(3.5 * GB),
+      file_count: 22_000,
+      mtime_secs: nowSecs - 96 * 86400,
+      age_days: 96,
+      purpose: "build_output" as const,
+    },
+  ];
+  const installerItems = [
+    {
+      key: "file:10:Unity-7000.0.0a23.pkg",
+      node_id: null,
+      parent_node_id: 10,
+      name: "Unity-7000.0.0a23.pkg",
+      path: "/System/Volumes/Data/Users/dev/projects/Unity-installers/7000.0.0a23/Unity-7000.0.0a23.pkg",
+      relative_path: "Unity-installers/7000.0.0a23/Unity-7000.0.0a23.pkg",
+      kind: "file" as const,
+      allocated_bytes: Math.round(4.11 * GB),
+      file_count: 1,
+      mtime_secs: nowSecs - 140 * 86400,
+      age_days: 140,
+      purpose: "general" as const,
+    },
+    {
+      key: "file:10:iOS-Build-Support.pkg",
+      node_id: null,
+      parent_node_id: 10,
+      name: "iOS-Build-Support.pkg",
+      path: "/System/Volumes/Data/Users/dev/projects/Unity-installers/7000.0.0a23/iOS-Build-Support.pkg",
+      relative_path: "Unity-installers/7000.0.0a23/iOS-Build-Support.pkg",
+      kind: "file" as const,
+      allocated_bytes: Math.round(760 * MB),
+      file_count: 1,
+      mtime_secs: nowSecs - 140 * 86400,
+      age_days: 140,
+      purpose: "general" as const,
+    },
+  ];
+
+  const cacheTotal = cacheItems.reduce((sum, i) => sum + i.allocated_bytes, 0);
+  const buildTotal = buildItems.reduce((sum, i) => sum + i.allocated_bytes, 0);
+  const installerTotal = installerItems.reduce((sum, i) => sum + i.allocated_bytes, 0);
+
+  return {
+    total_reclaimable_bytes: cacheTotal + buildTotal,
+    trash_bytes: demoTrashBytes,
+    groups: [
+      {
+        id: "rebuildable_cache",
+        risk: "low",
+        total_bytes: cacheTotal,
+        item_count: cacheItems.length,
+        items: cacheItems,
+      },
+      {
+        id: "build_output",
+        risk: "medium",
+        total_bytes: buildTotal,
+        item_count: buildItems.length,
+        items: buildItems,
+      },
+      {
+        id: "large_installers",
+        risk: "caution",
+        total_bytes: installerTotal,
+        item_count: installerItems.length,
+        items: installerItems,
+      },
+    ],
+  };
+}
+
+function buildDemoSnapshotDiff(baselineId: string): SnapshotDiff {
+  const baseline =
+    demoBaselines.find((b) => b.id === baselineId) ??
+    demoBaselines[0] ?? {
+      id: baselineId,
+      root_path: DEMO_TREE.path,
+      captured_at_unix: Math.floor(Date.now() / 1000) - 86400,
+      total_bytes: Math.round(58.8 * GB),
+      dir_count: 19_050,
+      pinned: false,
+      label: null,
+    };
+
+  const scale = baseline.id === "demo-baseline-1d" ? 0.35 : 1;
+  const g1 = Math.round(4.65 * GB * scale);
+  const g2 = Math.round(2.4 * GB * scale);
+  const g3 = Math.round(1.15 * GB * scale);
+  const s1 = -Math.round(1.4 * GB * scale);
+
+  return {
+    baseline,
+    current_total_bytes: DEMO_TREE.allocated_bytes,
+    baseline_total_bytes: baseline.total_bytes,
+    net_delta_bytes: DEMO_TREE.allocated_bytes - baseline.total_bytes,
+    top_grown: [
+      {
+        key: "dir:3",
+        node_id: 3,
+        name: "IPA",
+        path: "/System/Volumes/Data/Users/dev/projects/Galaxy-on-Fire-2-Unity-Remake-2026/Build/IPA",
+        relative_path: "Galaxy-on-Fire-2-Unity-Remake-2026/Build/IPA",
+        current_bytes: Math.round(6.73 * GB),
+        baseline_bytes: Math.round(6.73 * GB) - g1,
+        delta_bytes: g1,
+        purpose: "build_output",
+      },
+      {
+        key: "dir:7",
+        node_id: 7,
+        name: "Bee",
+        path: "/System/Volumes/Data/Users/dev/projects/Galaxy-on-Fire-2-Unity-Remake-2026/Library/Bee",
+        relative_path: "Galaxy-on-Fire-2-Unity-Remake-2026/Library/Bee",
+        current_bytes: Math.round(8.9 * GB),
+        baseline_bytes: Math.round(8.9 * GB) - g2,
+        delta_bytes: g2,
+        purpose: "rebuildable_cache",
+      },
+      {
+        key: "dir:13",
+        node_id: 13,
+        name: "src-tauri",
+        path: "/System/Volumes/Data/Users/dev/projects/disk-map-workspace/src-tauri",
+        relative_path: "disk-map-workspace/src-tauri",
+        current_bytes: Math.round(3.41 * GB),
+        baseline_bytes: Math.round(3.41 * GB) - g3,
+        delta_bytes: g3,
+        purpose: "build_output",
+      },
+    ],
+    top_shrunk: [
+      {
+        key: "dir:14",
+        node_id: 14,
+        name: "nxnative",
+        path: "/System/Volumes/Data/Users/dev/projects/nxnative",
+        relative_path: "nxnative",
+        current_bytes: Math.round(1.23 * GB),
+        baseline_bytes: Math.round(1.23 * GB) - s1,
+        delta_bytes: s1,
+        purpose: "general",
+      },
+    ],
+    moved_dirs: [
+      {
+        ino: 81492031,
+        from_path: "/System/Volumes/Data/Users/dev/projects/Archive/Previous-Metal-Backup",
+        to_path:
+          "/System/Volumes/Data/Users/dev/projects/Galaxy-on-Fire-2-Unity-Remake-2026/Build/Previous-Metal-Backup",
+        allocated_bytes: Math.round(2.82 * GB),
+      },
+    ],
+    growth_by_node_id: [
+      [1, g1 + g2],
+      [2, g1],
+      [3, g1],
+      [30, g1],
+      [6, g2],
+      [7, g2],
+      [70, g2],
+      [71, g2],
+      [72, g2],
+      [12, g3],
+      [13, g3],
+      [14, s1],
+    ],
   };
 }
