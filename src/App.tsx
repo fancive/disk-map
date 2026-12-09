@@ -8,6 +8,7 @@ import {
   getNodeCulprits,
   getView,
   isTauriRuntime,
+  listVolumes,
   openFdaSettings,
   openInTerminal,
   openRoot,
@@ -46,6 +47,7 @@ import type {
   DiskRowItem,
   InsightItem,
   MenuAction,
+  MountedVolume,
   ScanProgress,
   SearchResult,
   SnapshotDiff,
@@ -60,6 +62,40 @@ type ActiveTab = "map" | "details" | "insights" | "growth" | "errors";
 
 const SUMMARIZE_SMALL_KEY = "disk-map-summarize-small";
 const INCLUDE_CLOUD_KEY = "disk-map-include-cloud";
+const RECENT_ROOTS_KEY = "disk-map-recent-roots";
+const MAX_RECENT_ROOTS = 6;
+
+function readRecentRoots(): string[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_ROOTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const norm = normalizePathNoTrailing(trimmed);
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      out.push(norm);
+      if (out.length >= MAX_RECENT_ROOTS) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function writeRecentRoots(roots: string[]): void {
+  try {
+    window.localStorage.setItem(RECENT_ROOTS_KEY, JSON.stringify(roots.slice(0, MAX_RECENT_ROOTS)));
+  } catch {
+    // Ignore storage write failures in restricted environments.
+  }
+}
 
 function readStoredBool(key: string, fallback: boolean): boolean {
   try {
@@ -212,6 +248,33 @@ export function App() {
   const [dragHover, setDragHover] = useState<boolean>(false);
   const [scanVersion, setScanVersion] = useState<number>(0);
 
+  // Phase 4B state: mounted volumes & recent roots
+  const [volumes, setVolumes] = useState<MountedVolume[]>([]);
+  const [recentRoots, setRecentRoots] = useState<string[]>(() => readRecentRoots());
+
+  const refreshVolumes = useCallback(async () => {
+    try {
+      const list = await listVolumes();
+      setVolumes(list);
+    } catch {
+      // Ignore volume enumeration errors; fallback action remains available.
+    }
+  }, []);
+
+  const recordRecentRoot = useCallback((path: string) => {
+    const trimmed = path.trim();
+    if (!trimmed) return;
+    const norm = normalizePathNoTrailing(trimmed);
+    setRecentRoots((prev) => {
+      const next = [
+        norm,
+        ...prev.filter((p) => normalizePathNoTrailing(p) !== norm),
+      ].slice(0, MAX_RECENT_ROOTS);
+      writeRecentRoots(next);
+      return next;
+    });
+  }, []);
+
   const queuedPaths = useMemo(
     () => new Set(collectorItems.map((item) => item.path)),
     [collectorItems],
@@ -308,6 +371,7 @@ export function App() {
         setHistoryStack([next.current_node_id]);
         setHistoryIndex(0);
         setScanVersion((v) => v + 1);
+        recordRecentRoot(next.root_path);
         if (next.error_count > 0) {
           getAccessErrors()
             .then((items) => {
@@ -331,7 +395,7 @@ export function App() {
         }
       }
     },
-    [pickDefaultSelection, showError],
+    [pickDefaultSelection, recordRecentRoot, showError],
   );
 
   useEffect(() => {
@@ -376,6 +440,7 @@ export function App() {
       }
 
       if (disposed) return;
+      refreshVolumes();
       try {
         const root = await getDefaultRoot();
         if (!disposed) {
@@ -392,7 +457,7 @@ export function App() {
       disposed = true;
       cleanup?.();
     };
-  }, [loadRoot, pickDefaultSelection, showError]);
+  }, [loadRoot, pickDefaultSelection, refreshVolumes, showError]);
 
   // Drag-and-drop folder onto window
   const maxDepthRef = useRef<number>(maxDepth);
@@ -1238,6 +1303,8 @@ export function App() {
       <TopHeader
         rootName={rootTitle}
         rootPath={view?.root_path ?? messages.header.loadingRootPath}
+        volumes={volumes}
+        recentRoots={recentRoots}
         scanning={scanning}
         stopping={stopping}
         cancelled={Boolean(view?.cancelled)}
@@ -1260,6 +1327,8 @@ export function App() {
           loadRoot(home, maxDepth, false);
         }}
         onScanDataVolume={() => loadRoot("/System/Volumes/Data", maxDepth, false)}
+        onSelectRoot={(path) => loadRoot(path, maxDepth, false)}
+        onRefreshVolumes={refreshVolumes}
         exportingHtml={exportingHtml}
         onExportHtml={handleExportHtml}
         onOpenFda={() => openFdaSettings().catch(showError)}
@@ -1789,6 +1858,7 @@ export function App() {
             <DiskDetailsView
               directRows={view.direct_rows}
               largestFiles={view.largest_files}
+              fileCategories={view.file_categories}
               totalDirectRows={view.total_direct_rows}
               totalLargestFiles={view.total_largest_files}
               ledger={view.ledger}

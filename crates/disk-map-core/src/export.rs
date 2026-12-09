@@ -1,4 +1,4 @@
-use crate::model::ViewPayload;
+use crate::model::{DiskRowItem, SummaryKind, TreeItemKind, TreemapNodeView, ViewPayload};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Escape a JSON string so it is completely safe to embed inside a `<script>` tag.
@@ -35,6 +35,146 @@ fn escape_html(text: &str) -> String {
     out
 }
 
+fn localized_summary_label(
+    summary_kind: Option<SummaryKind>,
+    kind: &TreeItemKind,
+    name: &str,
+    dir_count: u64,
+    is_zh: bool,
+) -> Option<&'static str> {
+    let resolved = summary_kind.or_else(|| {
+        if matches!(kind, TreeItemKind::Summary) {
+            if name.starts_with(".git") {
+                Some(SummaryKind::Git)
+            } else if dir_count > 0 {
+                Some(SummaryKind::OtherItems)
+            } else {
+                Some(SummaryKind::LooseFiles)
+            }
+        } else {
+            None
+        }
+    })?;
+
+    Some(match (resolved, is_zh) {
+        (SummaryKind::Git, true) => ".git · 汇总",
+        (SummaryKind::Git, false) => ".git · Summary",
+        (SummaryKind::OtherItems, true) => "其余项目 · 汇总",
+        (SummaryKind::OtherItems, false) => "Other items",
+        (SummaryKind::LooseFiles, true) => "零散文件 · 汇总",
+        (SummaryKind::LooseFiles, false) => "Loose files",
+    })
+}
+
+fn localize_treemap_node(node: &mut TreemapNodeView, is_zh: bool) {
+    if let Some(label) = localized_summary_label(
+        node.summary_kind,
+        &node.kind,
+        &node.name,
+        node.dir_count,
+        is_zh,
+    ) {
+        node.name = label.to_string();
+    }
+    for child in &mut node.children {
+        localize_treemap_node(child, is_zh);
+    }
+}
+
+fn localize_row_item(row: &mut DiskRowItem, is_zh: bool) {
+    if let Some(label) =
+        localized_summary_label(row.summary_kind, &row.kind, &row.name, row.dir_count, is_zh)
+    {
+        row.name = label.to_string();
+    }
+}
+
+fn localized_i18n_json(is_zh: bool) -> String {
+    if is_zh {
+        serde_json::json!({
+            "exportedAt": "导出时间",
+            "scannedAt": "扫描时间",
+            "currentSize": "当前大小",
+            "volumeTotal": "总容量",
+            "scanned": "已扫描",
+            "unlocated": "未定位/受限",
+            "systemOther": "系统与其他",
+            "systemReserved": "系统保留",
+            "available": "可用空间",
+            "purgeableEstimate": "可清除（估算）",
+            "localSnapshots": "APFS 本地快照",
+            "snapshotSingular": "1 个快照",
+            "snapshotPluralSuffix": " 个快照",
+            "up": "返回上级",
+            "reset": "回到导出根",
+            "hint": "单击选中查看详情，双击文件夹在已导出层级内下钻",
+            "noDeeper": "该项没有更深层的已导出数据",
+            "inspector": "详情面板",
+            "kindDir": "文件夹",
+            "kindFile": "文件",
+            "kindSummary": "汇总项",
+            "summarySuffix": "汇总",
+            "summaryGit": ".git · 汇总",
+            "summaryOtherItems": "其余项目 · 汇总",
+            "summaryLooseFiles": "零散文件 · 汇总",
+            "allocated": "占用空间",
+            "share": "当前占比",
+            "files": "文件数",
+            "dirs": "文件夹数",
+            "modified": "修改时间",
+            "childrenTitle": "子项列表（点击选中 / 双击下钻）",
+            "emptyChildren": "无更深层已导出子项",
+            "copyPath": "复制路径",
+            "copied": "已复制",
+            "drillIn": "进入此目录",
+            "emptyCanvas": "当前目录无可视化占用数据",
+            "doubleClickTip": "双击可下钻",
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "exportedAt": "Exported",
+            "scannedAt": "Scanned",
+            "currentSize": "Current size",
+            "volumeTotal": "Capacity",
+            "scanned": "Scanned",
+            "unlocated": "Unlocated",
+            "systemOther": "System & Other",
+            "systemReserved": "System Reserved",
+            "available": "Available",
+            "purgeableEstimate": "Purgeable (est.)",
+            "localSnapshots": "APFS Local Snapshots",
+            "snapshotSingular": "1 snapshot",
+            "snapshotPluralSuffix": " snapshots",
+            "up": "Up",
+            "reset": "Reset Root",
+            "hint": "Click to inspect, double-click a folder to drill down within exported levels",
+            "noDeeper": "No deeper exported levels for this item",
+            "inspector": "Inspector",
+            "kindDir": "Folder",
+            "kindFile": "File",
+            "kindSummary": "Summary",
+            "summarySuffix": "Summary",
+            "summaryGit": ".git · Summary",
+            "summaryOtherItems": "Other items",
+            "summaryLooseFiles": "Loose files",
+            "allocated": "Allocated",
+            "share": "Share",
+            "files": "Files",
+            "dirs": "Folders",
+            "modified": "Modified",
+            "childrenTitle": "Children (click to select / double-click to drill in)",
+            "emptyChildren": "No deeper exported children",
+            "copyPath": "Copy Path",
+            "copied": "Copied",
+            "drillIn": "Drill In",
+            "emptyCanvas": "No allocated items to display",
+            "doubleClickTip": "Double-click to drill in",
+        })
+        .to_string()
+    }
+}
+
 /// Render a self-contained, zero-dependency offline HTML snapshot of `view`.
 pub fn render_offline_html(view: &ViewPayload, locale: &str) -> String {
     let is_zh = locale.to_ascii_lowercase().starts_with("zh");
@@ -55,7 +195,16 @@ pub fn render_offline_html(view: &ViewPayload, locale: &str) -> String {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(view.scanned_at_unix);
 
-    let view_json = serde_json::to_string(view).unwrap_or_else(|_| "{}".to_string());
+    let mut localized_view = view.clone();
+    localize_treemap_node(&mut localized_view.tree, is_zh);
+    for row in &mut localized_view.direct_rows {
+        localize_row_item(row, is_zh);
+    }
+    for row in &mut localized_view.largest_files {
+        localize_row_item(row, is_zh);
+    }
+
+    let view_json = serde_json::to_string(&localized_view).unwrap_or_else(|_| "{}".to_string());
     let safe_view_json = escape_json_for_script(&view_json);
 
     let meta_json = serde_json::json!({
@@ -65,8 +214,11 @@ pub fn render_offline_html(view: &ViewPayload, locale: &str) -> String {
     .to_string();
     let safe_meta_json = escape_json_for_script(&meta_json);
 
-    let safe_name = escape_html(&view.current_name);
-    let safe_path = escape_html(&view.current_path);
+    let i18n_json = localized_i18n_json(is_zh);
+    let safe_i18n_json = escape_json_for_script(&i18n_json);
+
+    let safe_name = escape_html(&localized_view.current_name);
+    let safe_path = escape_html(&localized_view.current_path);
     let safe_title = format!("{} — {}", safe_name, title_suffix);
 
     HTML_TEMPLATE
@@ -77,6 +229,7 @@ pub fn render_offline_html(view: &ViewPayload, locale: &str) -> String {
         .replace("__NOTICE_TEXT__", notice_text)
         .replace("__VIEW_JSON__", &safe_view_json)
         .replace("__META_JSON__", &safe_meta_json)
+        .replace("__I18N_JSON__", &safe_i18n_json)
 }
 
 const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
@@ -88,25 +241,27 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
   <style>
     :root {
       color-scheme: light dark;
-      --bg: #f5f6f8;
-      --surface: #ffffff;
-      --surface-alt: #f0f2f5;
-      --border: #dfe3ea;
-      --text: #141820;
-      --text-muted: #5a6475;
-      --accent: #2563eb;
-      --accent-soft: rgba(37, 99, 235, 0.12);
-      --badge-bg: #fef3c7;
-      --badge-text: #92400e;
-      --badge-border: #fde68a;
-      --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
-      --tooltip-bg: rgba(17, 24, 39, 0.94);
-      --tooltip-text: #f9fafb;
-      --c-scanned: #3b82f6;
-      --c-unlocated: #f59e0b;
-      --c-system: #8b5cf6;
-      --c-reserved: #64748b;
-      --c-available: #10b981;
+      --bg: #f6f3ee;
+      --surface: #fcfaf6;
+      --surface-alt: #f0ece4;
+      --border: #e1dbd0;
+      --text: #26231f;
+      --text-muted: #6c655c;
+      --accent: #5e7e72;
+      --accent-soft: rgba(94, 126, 114, 0.14);
+      --badge-bg: #f3ead7;
+      --badge-text: #7b5d2b;
+      --badge-border: #e3d2b1;
+      --shadow: 0 8px 24px rgba(40, 34, 26, 0.06);
+      --tooltip-bg: rgba(34, 31, 27, 0.94);
+      --tooltip-text: #faf8f4;
+      --c-scanned: #8aa89b;
+      --c-unlocated: #c9b7a2;
+      --c-system: #a6b5c6;
+      --c-reserved: #b9aebe;
+      --c-available: #b5b99e;
+      --c-purgeable: #c7ba99;
+      --c-snapshots: #a8b7b9;
       --radius: 12px;
       --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -114,20 +269,20 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #0f1116;
-        --surface: #171a21;
-        --surface-alt: #1f242e;
-        --border: #2b3240;
-        --text: #edf1f7;
-        --text-muted: #98a2b3;
-        --accent: #60a5fa;
-        --accent-soft: rgba(96, 165, 250, 0.16);
-        --badge-bg: rgba(245, 158, 11, 0.16);
-        --badge-text: #fcd34d;
-        --badge-border: rgba(245, 158, 11, 0.35);
-        --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
-        --tooltip-bg: rgba(15, 17, 22, 0.96);
-        --tooltip-text: #f3f4f6;
+        --bg: #151718;
+        --surface: #1d2022;
+        --surface-alt: #25292c;
+        --border: #33383c;
+        --text: #eceae4;
+        --text-muted: #9da2a6;
+        --accent: #9cb5a8;
+        --accent-soft: rgba(156, 181, 168, 0.18);
+        --badge-bg: rgba(199, 186, 153, 0.16);
+        --badge-text: #ded2b6;
+        --badge-border: rgba(199, 186, 153, 0.34);
+        --shadow: 0 10px 30px rgba(0, 0, 0, 0.42);
+        --tooltip-bg: rgba(20, 22, 24, 0.96);
+        --tooltip-text: #f3f1ec;
       }
     }
 
@@ -271,7 +426,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
     .volume-legend {
       flex: 1 1 360px;
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
       gap: 8px 16px;
     }
 
@@ -287,6 +442,15 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
       height: 10px;
       border-radius: 3px;
       flex-shrink: 0;
+    }
+
+    .legend-dot-outline {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      flex-shrink: 0;
+      border: 2px solid var(--c-purgeable);
+      background: transparent;
     }
 
     .legend-label {
@@ -658,73 +822,8 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 
       const VIEW = __VIEW_JSON__;
       const META = __META_JSON__;
+      const I18N = __I18N_JSON__;
       const isZh = String(META.locale || "").toLowerCase().startsWith("zh");
-
-      const I18N = isZh
-        ? {
-            exportedAt: "导出时间",
-            scannedAt: "扫描时间",
-            currentSize: "当前大小",
-            volumeTotal: "总容量",
-            scanned: "已扫描",
-            unlocated: "未定位/受限",
-            systemOther: "系统与其他",
-            systemReserved: "系统保留",
-            available: "可用空间",
-            purgeable: "可清除",
-            up: "返回上级",
-            reset: "回到导出根",
-            hint: "单击选中查看详情，双击文件夹在已导出层级内下钻",
-            noDeeper: "该项没有更深层的已导出数据",
-            inspector: "详情面板",
-            kindDir: "文件夹",
-            kindFile: "文件",
-            kindSummary: "汇总项",
-            allocated: "占用空间",
-            share: "当前占比",
-            files: "文件数",
-            dirs: "文件夹数",
-            modified: "修改时间",
-            childrenTitle: "子项列表（点击选中 / 双击下钻）",
-            emptyChildren: "无更深层已导出子项",
-            copyPath: "复制路径",
-            copied: "已复制",
-            drillIn: "进入此目录",
-            emptyCanvas: "当前目录无可视化占用数据",
-            doubleClickTip: "双击可下钻",
-          }
-        : {
-            exportedAt: "Exported",
-            scannedAt: "Scanned",
-            currentSize: "Current size",
-            volumeTotal: "Capacity",
-            scanned: "Scanned",
-            unlocated: "Unlocated",
-            systemOther: "System & Other",
-            systemReserved: "System Reserved",
-            available: "Available",
-            purgeable: "Purgeable",
-            up: "Up",
-            reset: "Reset Root",
-            hint: "Click to inspect, double-click a folder to drill down within exported levels",
-            noDeeper: "No deeper exported levels for this item",
-            inspector: "Inspector",
-            kindDir: "Folder",
-            kindFile: "File",
-            kindSummary: "Summary",
-            allocated: "Allocated",
-            share: "Share",
-            files: "Files",
-            dirs: "Folders",
-            modified: "Modified",
-            childrenTitle: "Children (click to select / double-click to drill in)",
-            emptyChildren: "No deeper exported children",
-            copyPath: "Copy Path",
-            copied: "Copied",
-            drillIn: "Drill In",
-            emptyCanvas: "No allocated items to display",
-            doubleClickTip: "Double-click to drill in",
-          };
 
       function fmtBytes(bytes) {
         if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -760,6 +859,22 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         if (kind === "directory") return I18N.kindDir;
         if (kind === "file") return I18N.kindFile;
         return I18N.kindSummary;
+      }
+
+      function localizeNodeName(node) {
+        if (!node) return "/";
+        if (node.kind === "directory" && node.aggregated) {
+          return (node.name || "") + " · " + I18N.summarySuffix;
+        }
+        if (node.summary_kind === "git") return I18N.summaryGit;
+        if (node.summary_kind === "other_items") return I18N.summaryOtherItems;
+        if (node.summary_kind === "loose_files") return I18N.summaryLooseFiles;
+        if (node.kind === "summary") {
+          if (String(node.name || "").startsWith(".git")) return I18N.summaryGit;
+          if ((node.dir_count || 0) > 0) return I18N.summaryOtherItems;
+          return I18N.summaryLooseFiles;
+        }
+        return node.name || "/";
       }
 
       function el(tag, className, text) {
@@ -848,11 +963,26 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         }
         if ((vol.purgeable_bytes || 0) > 0) {
           const item = el("div", "legend-item");
-          const dot = el("span", "legend-dot");
-          dot.style.background = "var(--border)";
-          item.appendChild(dot);
-          item.appendChild(el("span", "legend-label", I18N.purgeable));
+          item.appendChild(el("span", "legend-dot-outline"));
+          item.appendChild(el("span", "legend-label", I18N.purgeableEstimate));
           item.appendChild(el("span", "legend-val", fmtBytes(vol.purgeable_bytes)));
+          legend.appendChild(item);
+        }
+        const localSnapshots =
+          VIEW.ledger && Array.isArray(VIEW.ledger.local_snapshots)
+            ? VIEW.ledger.local_snapshots
+            : [];
+        if (localSnapshots.length > 0) {
+          const item = el("div", "legend-item");
+          const dot = el("span", "legend-dot");
+          dot.style.background = "var(--c-snapshots)";
+          item.appendChild(dot);
+          item.appendChild(el("span", "legend-label", I18N.localSnapshots));
+          const snapCountLabel =
+            localSnapshots.length === 1
+              ? I18N.snapshotSingular
+              : localSnapshots.length + I18N.snapshotPluralSuffix;
+          item.appendChild(el("span", "legend-val", snapCountLabel));
           legend.appendChild(item);
         }
       }
@@ -935,13 +1065,14 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           if (idx > 0) {
             container.appendChild(el("span", "crumb-sep", "/"));
           }
+          const displayName = localizeNodeName(node);
           const btn = el(
             "button",
             "crumb-btn" + (idx === navStack.length - 1 ? " active" : ""),
-            node.name || "/"
+            displayName
           );
           btn.type = "button";
-          btn.title = node.path || node.name || "";
+          btn.title = node.path || displayName;
           btn.addEventListener("click", function () {
             navigateToIndex(idx);
           });
@@ -959,7 +1090,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         const body = document.getElementById("inspector-body");
         while (body.firstChild) body.removeChild(body.firstChild);
 
-        body.appendChild(el("div", "sel-name", node.name || "/"));
+        body.appendChild(el("div", "sel-name", localizeNodeName(node)));
         body.appendChild(el("div", "sel-path", node.path || ""));
 
         const actionRow = el("div", "toolbar-actions");
@@ -1019,7 +1150,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
               "child-row" + (selectedNode && selectedNode.key === child.key ? " selected" : "")
             );
             row.type = "button";
-            row.appendChild(el("span", "child-name", child.name));
+            row.appendChild(el("span", "child-name", localizeNodeName(child)));
             row.appendChild(el("span", "child-size", fmtBytes(child.allocated_bytes || 0)));
             row.addEventListener("click", function () {
               selectedNode = child;
@@ -1123,34 +1254,81 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         return result;
       }
 
-      const HUES = [214, 162, 34, 266, 346, 192, 134, 20, 290, 48];
+      // Warm Morandi palette aligned with the Disk Map desktop app.
+      const MORANDI_PALETTE = [
+        "#9CB5A8",
+        "#C9B7A2",
+        "#A6B5C6",
+        "#C5B0B4",
+        "#B5B99E",
+        "#C7BA99",
+        "#A8B7B9",
+        "#B9AEBE",
+      ];
       const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
+
+      function parseHex(hex) {
+        const clean = hex.replace("#", "");
+        return [
+          parseInt(clean.slice(0, 2), 16),
+          parseInt(clean.slice(2, 4), 16),
+          parseInt(clean.slice(4, 6), 16),
+        ];
+      }
+
+      function mixHex(hexA, hexB, weightB) {
+        const a = parseHex(hexA);
+        const b = parseHex(hexB);
+        const w = Math.max(0, Math.min(1, weightB));
+        const r = Math.round(a[0] * (1 - w) + b[0] * w);
+        const g = Math.round(a[1] * (1 - w) + b[1] * w);
+        const bl = Math.round(a[2] * (1 - w) + b[2] * w);
+        return "rgb(" + r + ", " + g + ", " + bl + ")";
+      }
 
       function tileColors(node, hueIndex, depth, isDark) {
         if (node.kind === "summary") {
           return isDark
-            ? { fill: "#282e3a", header: "#323a49", border: "#444e61", text: "#d0d7e2" }
-            : { fill: "#e6e9ef", header: "#dadfe8", border: "#c5ccd8", text: "#334155" };
+            ? { fill: "#282c31", header: "#32373d", border: "#181b1e", text: "#d7d3cb" }
+            : { fill: "#e6e0d6", header: "#dbd4c8", border: "#f8f6f1", text: "#38332c" };
         }
-        const hue = HUES[hueIndex % HUES.length];
-        if (node.kind === "file") {
-          const sat = isDark ? 48 : 66;
-          const light = isDark ? Math.max(24, 34 - depth * 2) : Math.min(82, 70 + depth * 2);
+        const base = MORANDI_PALETTE[hueIndex % MORANDI_PALETTE.length];
+        if (isDark) {
+          const darkBase = "#181a1c";
+          if (node.kind === "file") {
+            const w = Math.min(0.72, 0.44 + depth * 0.06);
+            return {
+              fill: mixHex(base, darkBase, w),
+              header: mixHex(base, darkBase, Math.max(0.32, w - 0.1)),
+              border: "rgba(18, 20, 22, 0.85)",
+              text: "#f0ede7",
+            };
+          }
+          const w = Math.min(0.78, 0.56 + depth * 0.05);
           return {
-            fill: "hsl(" + hue + ", " + sat + "%, " + light + "%)",
-            header: "hsl(" + hue + ", " + sat + "%, " + (isDark ? light + 6 : light - 8) + "%)",
-            border: isDark ? "rgba(15,17,22,0.75)" : "rgba(255,255,255,0.85)",
-            text: isDark ? "#f3f6fb" : "#111827",
+            fill: mixHex(base, darkBase, w),
+            header: mixHex(base, darkBase, Math.max(0.36, w - 0.14)),
+            border: "rgba(18, 20, 22, 0.9)",
+            text: "#f0ede7",
           };
         }
-        const sat = isDark ? 36 : 52;
-        const light = isDark ? Math.max(18, 25 - depth * 2) : Math.min(92, 84 + depth * 2);
-        const headerLight = isDark ? Math.min(36, light + 8) : Math.max(66, light - 11);
+        const ivory = "#faf8f4";
+        if (node.kind === "file") {
+          const w = Math.min(0.45, 0.14 + depth * 0.07);
+          return {
+            fill: mixHex(base, ivory, w),
+            header: base,
+            border: "#f8f6f1",
+            text: "#221f1b",
+          };
+        }
+        const fillWeight = Math.min(0.62, 0.34 + depth * 0.07);
+        const headerWeight = Math.max(0.05, fillWeight - 0.24);
         return {
-          fill: "hsl(" + hue + ", " + sat + "%, " + light + "%)",
-          header: "hsl(" + hue + ", " + (sat + 6) + "%, " + headerLight + "%)",
-          border: isDark ? "rgba(12,15,20,0.85)" : "rgba(255,255,255,0.92)",
-          text: isDark ? "#edf2f7" : "#0f172a",
+          fill: mixHex(base, ivory, fillWeight),
+          header: mixHex(base, ivory, headerWeight),
+          border: "#f8f6f1",
+          text: "#221f1b",
         };
       }
 
@@ -1184,14 +1362,14 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
         const isDark = darkMedia.matches;
-        ctx.fillStyle = isDark ? "#11141b" : "#eef1f6";
+        ctx.fillStyle = isDark ? "#151718" : "#f2eee7";
         ctx.fillRect(0, 0, width, height);
 
         hitRects = [];
         const root = currentRoot();
         const topChildren = root.children || [];
         if (topChildren.length === 0) {
-          ctx.fillStyle = isDark ? "#98a2b3" : "#5a6475";
+          ctx.fillStyle = isDark ? "#9da2a6" : "#6c655c";
           ctx.font = "13px -apple-system, BlinkMacSystemFont, sans-serif";
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
@@ -1242,7 +1420,8 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
                 "-apple-system, BlinkMacSystemFont, sans-serif";
               ctx.textAlign = "left";
               ctx.textBaseline = "top";
-              const label = p.node.name + (p.w >= 110 ? " · " + fmtBytes(p.node.allocated_bytes) : "");
+              const displayName = localizeNodeName(p.node);
+              const label = displayName + (p.w >= 110 ? " · " + fmtBytes(p.node.allocated_bytes) : "");
               const clipped = truncateText(label, p.w - 10);
               if (clipped) {
                 ctx.fillText(clipped, p.x + 5, p.y + (canNest ? 3 : 4));
@@ -1283,9 +1462,9 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
           }
         }
 
-        drawHighlight(selectedNode, isDark ? "#60a5fa" : "#2563eb", 2.5);
+        drawHighlight(selectedNode, isDark ? "#9cb5a8" : "#4b6b5f", 2.5);
         if (hoveredNode && (!selectedNode || hoveredNode.key !== selectedNode.key)) {
-          drawHighlight(hoveredNode, isDark ? "#f8fafc" : "#0f172a", 1.75);
+          drawHighlight(hoveredNode, isDark ? "#eceae4" : "#26231f", 1.75);
         }
       }
 
@@ -1310,7 +1489,7 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
         }
         while (tooltip.firstChild) tooltip.removeChild(tooltip.firstChild);
         const rootBytes = currentRoot().allocated_bytes || 0;
-        tooltip.appendChild(el("div", "tooltip-title", node.name));
+        tooltip.appendChild(el("div", "tooltip-title", localizeNodeName(node)));
         let metaText =
           kindLabel(node.kind) +
           " · " +
@@ -1392,3 +1571,190 @@ const HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{
+        ApfsLocalSnapshot, PhysicalLedger, ScanMode, SummaryKind, TreeItemKind, TreemapNodeView,
+        ViewPayload, VolumeSummary,
+    };
+    use crate::policy::PathPurpose;
+
+    fn sample_view_with_summaries_and_ledger() -> ViewPayload {
+        ViewPayload {
+            root_path: "/tmp/demo".to_string(),
+            current_node_id: 0,
+            current_path: "/tmp/demo".to_string(),
+            current_name: "demo".to_string(),
+            current_allocated_bytes: 1_000_000,
+            current_file_count: 15,
+            current_dir_count: 4,
+            current_mtime_secs: 1_700_000_000,
+            current_complete: true,
+            breadcrumbs: Vec::new(),
+            volume: VolumeSummary {
+                volume_mount: "/".to_string(),
+                total_bytes: 500_000_000_000,
+                scanned_bytes: 1_000_000,
+                unlocated_bytes: 0,
+                system_and_other_bytes: 100_000_000_000,
+                system_reserved_bytes: 10_000_000_000,
+                available_bytes: 389_999_000_000,
+                purgeable_bytes: 12_345_678_900,
+                scanned_overcount_bytes: 0,
+            },
+            tree: TreemapNodeView {
+                key: "dir:0".to_string(),
+                node_id: Some(0),
+                name: "demo".to_string(),
+                folded_segments: Vec::new(),
+                path: "/tmp/demo".to_string(),
+                kind: TreeItemKind::Directory,
+                allocated_bytes: 1_000_000,
+                file_count: 15,
+                dir_count: 4,
+                mtime_secs: 1_700_000_000,
+                complete: true,
+                aggregated: false,
+                purpose: PathPurpose::General,
+                summary_kind: None,
+                children: vec![
+                    TreemapNodeView {
+                        key: "summary:1".to_string(),
+                        node_id: None,
+                        name: "零散文件 · 汇总".to_string(),
+                        folded_segments: Vec::new(),
+                        path: "/tmp/demo".to_string(),
+                        kind: TreeItemKind::Summary,
+                        allocated_bytes: 400_000,
+                        file_count: 5,
+                        dir_count: 0,
+                        mtime_secs: 1_700_000_000,
+                        complete: true,
+                        aggregated: false,
+                        purpose: PathPurpose::General,
+                        summary_kind: Some(SummaryKind::LooseFiles),
+                        children: Vec::new(),
+                    },
+                    TreemapNodeView {
+                        key: "summary:2".to_string(),
+                        node_id: None,
+                        name: "其余项目 · 汇总".to_string(),
+                        folded_segments: Vec::new(),
+                        path: "/tmp/demo".to_string(),
+                        kind: TreeItemKind::Summary,
+                        allocated_bytes: 350_000,
+                        file_count: 6,
+                        dir_count: 2,
+                        mtime_secs: 1_700_000_000,
+                        complete: true,
+                        aggregated: false,
+                        purpose: PathPurpose::General,
+                        summary_kind: Some(SummaryKind::OtherItems),
+                        children: Vec::new(),
+                    },
+                    TreemapNodeView {
+                        key: "summary:3".to_string(),
+                        node_id: None,
+                        name: ".git · 汇总".to_string(),
+                        folded_segments: Vec::new(),
+                        path: "/tmp/demo/.git".to_string(),
+                        kind: TreeItemKind::Summary,
+                        allocated_bytes: 250_000,
+                        file_count: 4,
+                        dir_count: 1,
+                        mtime_secs: 1_700_000_000,
+                        complete: true,
+                        aggregated: false,
+                        purpose: PathPurpose::General,
+                        summary_kind: Some(SummaryKind::Git),
+                        children: Vec::new(),
+                    },
+                ],
+            },
+            direct_rows: Vec::new(),
+            largest_files: Vec::new(),
+            deep_culprits: Vec::new(),
+            error_count: 0,
+            last_mode: ScanMode::Full,
+            last_duration_ms: 12,
+            last_dirty_dirs: 0,
+            scanned_at_unix: 1_700_000_000,
+            total_dirs: 5,
+            total_files: 15,
+            cancelled: false,
+            include_cloud: false,
+            summarize_small: true,
+            excluded_paths: Vec::new(),
+            ledger: Some(PhysicalLedger {
+                physical_device: "disk0".to_string(),
+                physical_bytes: 500_000_000_000,
+                layout_remainder_bytes: 0,
+                data_volume_device: Some("disk3s5".to_string()),
+                data_volume_used_bytes: Some(110_000_000_000),
+                same_data_volume: true,
+                containers: Vec::new(),
+                local_snapshots: vec![
+                    ApfsLocalSnapshot {
+                        name: "com.apple.TimeMachine.2026-01-01-000000.local".to_string(),
+                        xid: 101,
+                        date: "2026-01-01-000000".to_string(),
+                        purgeable: true,
+                    },
+                    ApfsLocalSnapshot {
+                        name: "com.apple.TimeMachine.2026-01-02-000000.local".to_string(),
+                        xid: 102,
+                        date: "2026-01-02-000000".to_string(),
+                        purgeable: true,
+                    },
+                ],
+            }),
+            dataless_file_count: 0,
+            file_categories: Vec::new(),
+            total_direct_rows: 0,
+            total_largest_files: 0,
+        }
+    }
+
+    #[test]
+    fn offline_html_uses_morandi_palette_and_localizes_summaries_and_volume_details() {
+        let view = sample_view_with_summaries_and_ledger();
+
+        let html_en = render_offline_html(&view, "en");
+        for hex in [
+            "#9CB5A8", "#C9B7A2", "#A6B5C6", "#C5B0B4", "#B5B99E", "#C7BA99", "#A8B7B9", "#B9AEBE",
+        ] {
+            assert!(
+                html_en.contains(hex),
+                "expected Morandi palette color {} in offline HTML",
+                hex
+            );
+        }
+        assert!(html_en.contains("Loose files"));
+        assert!(html_en.contains("Other items"));
+        assert!(html_en.contains(".git · Summary"));
+        assert!(
+            !html_en.contains("零散文件 · 汇总"),
+            "English HTML export must not contain Chinese loose files summary label"
+        );
+        assert!(
+            !html_en.contains("其余项目 · 汇总"),
+            "English HTML export must not contain Chinese other items summary label"
+        );
+        assert!(
+            !html_en.contains(".git · 汇总"),
+            "English HTML export must not contain Chinese git summary label"
+        );
+        assert!(html_en.contains("Purgeable (est.)"));
+        assert!(html_en.contains("APFS Local Snapshots"));
+        assert!(html_en.contains("\"local_snapshots\""));
+
+        let html_zh = render_offline_html(&view, "zh-CN");
+        assert!(html_zh.contains("零散文件 · 汇总"));
+        assert!(html_zh.contains("其余项目 · 汇总"));
+        assert!(html_zh.contains(".git · 汇总"));
+        assert!(html_zh.contains("可清除（估算）"));
+        assert!(html_zh.contains("APFS 本地快照"));
+    }
+}

@@ -1,11 +1,18 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { localizeNodeName, useI18n } from "../i18n";
-import type { ApfsVolumeEntry, DiskRowItem, PhysicalLedger } from "../types";
+import type {
+  ApfsVolumeEntry,
+  DiskRowItem,
+  FileCategory,
+  FileCategoryStat,
+  PhysicalLedger,
+} from "../types";
 import { formatBytes, formatCount, formatPercent, formatTimestamp } from "../utils/format";
 
 interface DiskDetailsViewProps {
   directRows: DiskRowItem[];
   largestFiles: DiskRowItem[];
+  fileCategories?: FileCategoryStat[];
   totalDirectRows?: number;
   totalLargestFiles?: number;
   ledger?: PhysicalLedger | null;
@@ -19,6 +26,11 @@ interface DiskDetailsViewProps {
   onContextMenuRow?: (item: DiskRowItem, clientX: number, clientY: number) => void;
 }
 
+type DetailsMode = "children" | "files" | "categories" | "ledger";
+type SortColumn = "name" | "size" | "files" | "modified";
+type SortDirection = "asc" | "desc";
+type KindFilter = "all" | "directory" | "file";
+
 const VOLUME_PALETTE = [
   "#90A58B",
   "#CF9E85",
@@ -28,6 +40,19 @@ const VOLUME_PALETTE = [
   "#A3B5AF",
 ];
 const METADATA_COLOR = "#B8B4AC";
+
+const CATEGORY_COLORS: Record<FileCategory, string> = {
+  video: "#C2847A",
+  audio: "#B89CB0",
+  image: "#CCB686",
+  archive_installer: "#CF9E85",
+  disk_image_vm: "#A88B7D",
+  model_weights: "#8D9DB6",
+  code_text: "#90A58B",
+  document: "#96AEBF",
+  binary_lib: "#8FA8A2",
+  other: "#B8B4AC",
+};
 
 function pickVolumeColor(
   vol: ApfsVolumeEntry,
@@ -50,6 +75,7 @@ const READ_ONLY_SNAPSHOT_CMD = "tmutil listlocalsnapshots /";
 export function DiskDetailsView({
   directRows,
   largestFiles,
+  fileCategories,
   totalDirectRows,
   totalLargestFiles,
   ledger,
@@ -63,15 +89,97 @@ export function DiskDetailsView({
   onContextMenuRow,
 }: DiskDetailsViewProps) {
   const { locale, messages } = useI18n();
-  const [mode, setMode] = useState<"children" | "files" | "ledger">("children");
+  const [mode, setMode] = useState<DetailsMode>("children");
+  const [sortCol, setSortCol] = useState<SortColumn>("size");
+  const [sortDir, setSortDir] = useState<SortDirection>("desc");
+  const [filterText, setFilterText] = useState("");
+  const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [copiedCmd, setCopiedCmd] = useState(false);
-  const rows = mode === "children" ? directRows : largestFiles;
+
+  const sourceRows = mode === "children" ? directRows : largestFiles;
   const totalCount =
     mode === "children"
       ? (totalDirectRows ?? directRows.length)
       : (totalLargestFiles ?? largestFiles.length);
-  const isTruncated = mode !== "ledger" && totalCount > rows.length;
+  const isTableMode = mode === "children" || mode === "files";
+  const isTruncated = isTableMode && totalCount > sourceRows.length;
   const localSnapshots = ledger?.local_snapshots ?? [];
+
+  const handleSortClick = (col: SortColumn) => {
+    if (sortCol === col) {
+      setSortDir((prev) => (prev === "desc" ? "asc" : "desc"));
+    } else {
+      setSortCol(col);
+      setSortDir(col === "name" ? "asc" : "desc");
+    }
+  };
+
+  const processedRows = useMemo(() => {
+    if (!isTableMode) return [];
+    const query = filterText.trim().toLowerCase();
+    const filtered = sourceRows.filter((row) => {
+      if (mode === "children" && kindFilter !== "all" && row.kind !== kindFilter) {
+        return false;
+      }
+      if (!query) return true;
+      const displayName = localizeNodeName(row, messages).toLowerCase();
+      return (
+        displayName.includes(query) ||
+        row.name.toLowerCase().includes(query) ||
+        row.path.toLowerCase().includes(query)
+      );
+    });
+
+    const dir = sortDir === "asc" ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      let cmp = 0;
+      switch (sortCol) {
+        case "name":
+          cmp = localizeNodeName(a, messages).localeCompare(
+            localizeNodeName(b, messages),
+            locale,
+            { sensitivity: "base", numeric: true },
+          );
+          break;
+        case "size":
+          cmp = a.allocated_bytes - b.allocated_bytes;
+          break;
+        case "files":
+          cmp = a.file_count - b.file_count;
+          break;
+        case "modified":
+          cmp = a.mtime_secs - b.mtime_secs;
+          break;
+      }
+      if (cmp !== 0) return cmp * dir;
+      return b.allocated_bytes - a.allocated_bytes;
+    });
+  }, [filterText, isTableMode, kindFilter, locale, messages, mode, sortCol, sortDir, sourceRows]);
+
+  const sortedCategories = useMemo(() => {
+    const items = (fileCategories ?? []).filter(
+      (c) => c.allocated_bytes > 0 || c.file_count > 0,
+    );
+    return [...items].sort((a, b) => {
+      if (b.allocated_bytes !== a.allocated_bytes) {
+        return b.allocated_bytes - a.allocated_bytes;
+      }
+      return b.file_count - a.file_count;
+    });
+  }, [fileCategories]);
+
+  const categoryTotals = useMemo(() => {
+    let bytes = 0;
+    let files = 0;
+    for (const c of sortedCategories) {
+      bytes += c.allocated_bytes;
+      files += c.file_count;
+    }
+    return { bytes, files };
+  }, [sortedCategories]);
+
+  const isFiltered =
+    filterText.trim().length > 0 || (mode === "children" && kindFilter !== "all");
 
   async function handleCopyDiagCommand() {
     try {
@@ -81,6 +189,35 @@ export function DiskDetailsView({
     } catch {
       // Ignore clipboard failures in restricted environments.
     }
+  }
+
+  function renderSortHeader(
+    col: SortColumn,
+    label: string,
+    alignRight = false,
+  ) {
+    const active = sortCol === col;
+    const ariaSort = active
+      ? sortDir === "asc"
+        ? "ascending"
+        : "descending"
+      : "none";
+    const arrow = active ? (sortDir === "desc" ? "↓" : "↑") : "↕";
+    return (
+      <th className={alignRight ? "col-num" : undefined} aria-sort={ariaSort}>
+        <button
+          type="button"
+          className={`sort-header-btn${active ? " is-active" : ""}${alignRight ? " is-right" : ""}`}
+          aria-label={messages.details.sortBy(label)}
+          onClick={() => handleSortClick(col)}
+        >
+          <span>{label}</span>
+          <span className="sort-arrow" aria-hidden="true">
+            {arrow}
+          </span>
+        </button>
+      </th>
+    );
   }
 
   return (
@@ -108,6 +245,15 @@ export function DiskDetailsView({
             onClick={() => setMode("files")}
           >
             {messages.details.largestFiles(formatCount(largestFiles.length, locale))}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "categories"}
+            className={mode === "categories" ? "seg-active" : ""}
+            onClick={() => setMode("categories")}
+          >
+            {messages.details.fileTypes}
           </button>
           <button
             type="button"
@@ -337,30 +483,201 @@ export function DiskDetailsView({
             </div>
           )}
         </div>
+      ) : mode === "categories" ? (
+        <div className="categories-scroll">
+          {sortedCategories.length === 0 ? (
+            <div className="ledger-empty">{messages.details.categories.empty}</div>
+          ) : (
+            <div className="categories-content">
+              <div className="categories-header">
+                <h3 className="ledger-title">{messages.details.categories.title}</h3>
+                <p className="ledger-note">
+                  {messages.details.categories.subtitle(
+                    formatCount(categoryTotals.files, locale),
+                    formatBytes(categoryTotals.bytes),
+                  )}
+                </p>
+              </div>
+
+              <div className="ledger-container">
+                <div
+                  className="ledger-bar categories-stacked-bar"
+                  role="img"
+                  aria-label={messages.details.categories.title}
+                >
+                  {sortedCategories.map((stat) => {
+                    const total = Math.max(categoryTotals.bytes, 1);
+                    const pct = (stat.allocated_bytes / total) * 100;
+                    if (pct <= 0) return null;
+                    const label = messages.details.categories.labels[stat.category];
+                    return (
+                      <div
+                        key={stat.category}
+                        className="ledger-bar-seg"
+                        style={{
+                          width: `${pct}%`,
+                          backgroundColor: CATEGORY_COLORS[stat.category],
+                        }}
+                        title={`${label}: ${formatBytes(stat.allocated_bytes)} (${formatPercent(stat.allocated_bytes, total)})`}
+                      />
+                    );
+                  })}
+                </div>
+
+                <table className="disk-table categories-table">
+                  <thead>
+                    <tr>
+                      <th>{messages.details.categories.columnCategory}</th>
+                      <th className="col-num">{messages.details.columns.files}</th>
+                      <th className="col-num">{messages.details.columns.size}</th>
+                      <th className="col-bar categories-bar-col">{messages.details.columns.share}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sortedCategories.map((stat) => {
+                      const total = Math.max(categoryTotals.bytes, 1);
+                      const pct = (stat.allocated_bytes / total) * 100;
+                      const color = CATEGORY_COLORS[stat.category];
+                      const label = messages.details.categories.labels[stat.category];
+                      return (
+                        <tr key={stat.category}>
+                          <td>
+                            <span className="category-name-cell">
+                              <span
+                                className="ledger-swatch"
+                                style={{ backgroundColor: color }}
+                                aria-hidden="true"
+                              />
+                              <span className="category-label">{label}</span>
+                            </span>
+                          </td>
+                          <td className="col-num">{formatCount(stat.file_count, locale)}</td>
+                          <td className="col-num category-bytes-cell">
+                            {formatBytes(stat.allocated_bytes)}
+                          </td>
+                          <td className="col-bar categories-bar-col">
+                            <div className="share-bar-wrap">
+                              <div className="share-bar-track">
+                                <div
+                                  className="share-bar-fill"
+                                  style={{
+                                    width: `${Math.min(100, Math.max(1, pct))}%`,
+                                    backgroundColor: color,
+                                  }}
+                                />
+                              </div>
+                              <span className="share-bar-pct">
+                                {formatPercent(stat.allocated_bytes, total)}
+                              </span>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
       ) : (
         <>
+          <div className="details-filter-bar">
+            <div className="details-filter-input-wrap">
+              <svg
+                className="details-filter-icon"
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <input
+                type="text"
+                className="details-filter-input"
+                placeholder={messages.details.filterPlaceholder}
+                aria-label={messages.details.filterAria}
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+              />
+              {filterText && (
+                <button
+                  type="button"
+                  className="details-filter-clear"
+                  aria-label={messages.details.clearFilter}
+                  onClick={() => setFilterText("")}
+                >
+                  ×
+                </button>
+              )}
+            </div>
+
+            {mode === "children" && (
+              <div
+                className="details-kind-pills"
+                role="group"
+                aria-label={messages.details.kindFilterAria}
+              >
+                {(
+                  [
+                    ["all", messages.details.kindAll],
+                    ["directory", messages.details.kindFolders],
+                    ["file", messages.details.kindFiles],
+                  ] as const
+                ).map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    className={`kind-pill-btn${kindFilter === value ? " is-active" : ""}`}
+                    aria-pressed={kindFilter === value}
+                    onClick={() => setKindFilter(value)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {isFiltered && (
+              <span className="details-filter-count" role="status">
+                {messages.details.filteredCount(
+                  formatCount(processedRows.length, locale),
+                  formatCount(sourceRows.length, locale),
+                )}
+              </span>
+            )}
+          </div>
+
           {isTruncated && (
             <div className="details-truncation-banner" role="status">
               {messages.details.truncationBanner(
-                formatCount(rows.length, locale),
+                formatCount(sourceRows.length, locale),
                 formatCount(totalCount, locale),
               )}
             </div>
           )}
+
           <div className="table-scroll">
             <table className="disk-table">
               <thead>
                 <tr>
-                  <th>{messages.details.columns.nameAndPath}</th>
-                  <th className="col-num">{messages.details.columns.size}</th>
+                  {renderSortHeader("name", messages.details.columns.nameAndPath)}
+                  {renderSortHeader("size", messages.details.columns.size, true)}
                   <th className="col-bar">{messages.details.columns.share}</th>
-                  <th className="col-num">{messages.details.columns.files}</th>
-                  <th className="col-num">{messages.details.columns.modified}</th>
+                  {renderSortHeader("files", messages.details.columns.files, true)}
+                  {renderSortHeader("modified", messages.details.columns.modified, true)}
                   <th className="col-actions">{messages.details.columns.actions}</th>
                 </tr>
               </thead>
               <tbody>
-                {rows.map((row) => {
+                {processedRows.map((row) => {
                   const displayName = localizeNodeName(row, messages);
                   const isSummary = row.kind === "summary";
                   const isQueued = Boolean(queuedPaths?.has(row.path));
@@ -448,10 +765,12 @@ export function DiskDetailsView({
                     </tr>
                   );
                 })}
-                {rows.length === 0 && (
+                {processedRows.length === 0 && (
                   <tr>
                     <td colSpan={6} className="table-empty">
-                      {messages.details.empty}
+                      {isFiltered && sourceRows.length > 0
+                        ? messages.details.emptyFiltered
+                        : messages.details.empty}
                     </td>
                   </tr>
                 )}
