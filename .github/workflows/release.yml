@@ -78,13 +78,18 @@ jobs:
             echo "Apple Developer ID secrets not configured; building unsigned archive."
           fi
 
-      - name: Build macOS app
+      - name: Build macOS app (signed)
+        if: steps.apple_sign.outputs.enabled == 'true'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles app
+
+      - name: Build macOS app (unsigned)
+        if: steps.apple_sign.outputs.enabled != 'true'
         run: pnpm tauri build --target ${{ matrix.target }} --bundles app
 
       - name: Build CLI
