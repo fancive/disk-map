@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "disk-map-app"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "disk-map-core",
  "serde",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "disk-map-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "disk-map-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bincode",
  "crossbeam-deque",
