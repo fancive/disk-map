@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { localizeNodeName, useI18n, type Messages } from "../i18n";
 import type { ResolvedTheme } from "../theme";
 import type { TreemapNodeView } from "../types";
@@ -13,6 +13,7 @@ interface TreemapCanvasProps {
   scanning?: boolean;
   onSelect: (node: TreemapNodeView) => void;
   onDrillDown: (node: TreemapNodeView) => void;
+  onContextMenuNode?: (node: TreemapNodeView, clientX: number, clientY: number) => void;
 }
 
 interface LabelColors {
@@ -173,13 +174,16 @@ export function TreemapCanvas({
   scanning = false,
   onSelect,
   onDrillDown,
+  onContextMenuNode,
 }: TreemapCanvasProps) {
   const { locale, messages } = useI18n();
   const containerRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const baseCanvasRef = useRef<HTMLCanvasElement>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const cursorPosRef = useRef({ x: 0, y: 0 });
   const [size, setSize] = useState({ width: 820, height: 480 });
   const [hoveredBox, setHoveredBox] = useState<LayoutBox | null>(null);
-  const [cursorPos, setCursorPos] = useState({ x: 0, y: 0 });
 
   useEffect(() => {
     const el = containerRef.current;
@@ -205,14 +209,16 @@ export function TreemapCanvas({
     );
   }, [root, maxDepth, size.width, size.height]);
 
+  // Draw shallow-to-deep so child rectangles paint cleanly inside parent containers.
+  const orderedBoxes = useMemo(() => [...boxes].sort((a, b) => a.depth - b.depth), [boxes]);
+  const hoveredKey = hoveredBox?.node.key ?? null;
+
+  // Static base layer: background, rectangles, borders, and labels.
   useEffect(() => {
-    const canvas = canvasRef.current;
+    const canvas = baseCanvasRef.current;
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.max(1, Math.floor(size.width * dpr));
-    canvas.height = Math.max(1, Math.floor(size.height * dpr));
-    canvas.style.width = `${size.width}px`;
-    canvas.style.height = `${size.height}px`;
+    syncCanvasSize(canvas, size.width, size.height, dpr);
 
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
@@ -222,19 +228,14 @@ export function TreemapCanvas({
     const umbrellaStyle = isDark ? DARK_UMBRELLA : LIGHT_UMBRELLA;
 
     ctx.save();
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, size.width, size.height);
     ctx.fillStyle = isDark ? "#1E1C19" : "#F7F5F0";
     drawRoundedRect(ctx, 0, 0, size.width, size.height, 8);
     ctx.fill();
 
-    // Draw shallow-to-deep so child rectangles paint cleanly inside parent containers.
-    const ordered = [...boxes].sort((a, b) => a.depth - b.depth);
-
-    for (const box of ordered) {
+    for (const box of orderedBoxes) {
       const { x, y, w, h } = box.rect;
-      const isSelected = selectedKey === box.node.key;
-      const isHovered = hoveredBox?.node.key === box.node.key;
 
       let fill: string;
       let border: string;
@@ -262,12 +263,6 @@ export function TreemapCanvas({
       ctx.fillStyle = fill;
       ctx.fill();
 
-      if (isHovered && !isSelected) {
-        drawRoundedRect(ctx, x, y, w, h, radius);
-        ctx.fillStyle = isDark ? "rgba(255, 255, 255, 0.09)" : "rgba(255, 255, 255, 0.16)";
-        ctx.fill();
-      }
-
       // Crisp inner light separator border
       drawRoundedRect(ctx, x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1), radius);
       ctx.lineWidth = box.depth === 1 ? 1.2 : box.depth <= 3 ? 1 : 0.85;
@@ -276,7 +271,14 @@ export function TreemapCanvas({
 
       // Label rendering
       ctx.save();
-      drawRoundedRect(ctx, x + 1, y + 1, Math.max(0, w - 2), Math.max(0, h - 2), Math.max(1, radius - 1));
+      drawRoundedRect(
+        ctx,
+        x + 1,
+        y + 1,
+        Math.max(0, w - 2),
+        Math.max(0, h - 2),
+        Math.max(1, radius - 1),
+      );
       ctx.clip();
 
       if (box.isContainer) {
@@ -313,7 +315,16 @@ export function TreemapCanvas({
         const sizeFontSize = titleSize - 1;
 
         const startY = h >= 88 ? y + h * 0.44 : y + padY + titleSize * 0.85;
-        drawNodeLabel(ctx, box.node, messages, x + padX, startY, w - padX * 2, titleSize, labelColors);
+        drawNodeLabel(
+          ctx,
+          box.node,
+          messages,
+          x + padX,
+          startY,
+          w - padX * 2,
+          titleSize,
+          labelColors,
+        );
 
         if (h >= 42) {
           ctx.font = `400 ${sizeFontSize}px ${FONT_STACK}`;
@@ -324,6 +335,36 @@ export function TreemapCanvas({
       }
 
       ctx.restore();
+    }
+
+    ctx.restore();
+  }, [orderedBoxes, messages, resolvedTheme, size.width, size.height]);
+
+  // Interactive overlay layer: hover tint and selected frame only.
+  useEffect(() => {
+    const canvas = overlayCanvasRef.current;
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    syncCanvasSize(canvas, size.width, size.height, dpr);
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const isDark = resolvedTheme === "dark";
+
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, size.width, size.height);
+
+    if (hoveredKey && hoveredKey !== selectedKey) {
+      const hovered = boxes.find((b) => b.node.key === hoveredKey);
+      if (hovered) {
+        const { x, y, w, h } = hovered.rect;
+        const radius = hovered.depth === 1 ? 6 : hovered.depth <= 3 ? 4 : 3;
+        drawRoundedRect(ctx, x, y, w, h, radius);
+        ctx.fillStyle = isDark ? "rgba(255, 255, 255, 0.09)" : "rgba(255, 255, 255, 0.16)";
+        ctx.fill();
+      }
     }
 
     // Draw selected frame on top so it's never occluded by sibling borders.
@@ -340,14 +381,32 @@ export function TreemapCanvas({
     }
 
     ctx.restore();
-  }, [boxes, hoveredBox, messages, resolvedTheme, selectedKey, size.width, size.height]);
+  }, [boxes, hoveredKey, selectedKey, resolvedTheme, size.width, size.height]);
 
-  function locateEvent(e: React.MouseEvent<HTMLCanvasElement>): LayoutBox | null {
+  // Synchronously position tooltip on initial mount or when hovered tile / viewport changes.
+  useLayoutEffect(() => {
+    const tip = tooltipRef.current;
+    if (!hoveredBox || !tip) return;
+    const { tx, ty } = computeTooltipCoords(
+      cursorPosRef.current.x,
+      cursorPosRef.current.y,
+      hoveredBox,
+      size.width,
+      size.height,
+    );
+    tip.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+  }, [hoveredBox, size.width, size.height]);
+
+  function locateEvent(e: React.MouseEvent<HTMLCanvasElement>): {
+    x: number;
+    y: number;
+    hit: LayoutBox | null;
+  } {
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    setCursorPos({ x, y });
-    return hitTestLayout(boxes, x, y);
+    cursorPosRef.current = { x, y };
+    return { x, y, hit: hitTestLayout(boxes, x, y) };
   }
 
   return (
@@ -357,37 +416,47 @@ export function TreemapCanvas({
       ) : (
         <>
           <canvas
-            ref={canvasRef}
+            ref={baseCanvasRef}
             className="treemap-canvas"
             onMouseMove={(e) => {
-              setHoveredBox(locateEvent(e));
+              const { x, y, hit } = locateEvent(e);
+              if (hit && tooltipRef.current) {
+                const { tx, ty } = computeTooltipCoords(x, y, hit, size.width, size.height);
+                tooltipRef.current.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+              }
+              setHoveredBox((prev) => (prev?.node.key === hit?.node.key ? prev : hit));
             }}
             onMouseLeave={() => setHoveredBox(null)}
             onClick={(e) => {
-              const hit = locateEvent(e);
+              const { hit } = locateEvent(e);
               if (hit) onSelect(hit.node);
             }}
             onDoubleClick={(e) => {
-              const hit = locateEvent(e);
+              const { hit } = locateEvent(e);
               if (hit && hit.node.kind === "directory" && hit.node.node_id !== null) {
                 onDrillDown(hit.node);
               }
             }}
+            onContextMenu={(e) => {
+              if (!onContextMenuNode) return;
+              const { hit } = locateEvent(e);
+              if (hit) {
+                e.preventDefault();
+                onContextMenuNode(hit.node, e.clientX, e.clientY);
+              }
+            }}
+          />
+          <canvas
+            ref={overlayCanvasRef}
+            className="treemap-canvas treemap-canvas-overlay"
+            aria-hidden="true"
           />
 
           {hoveredBox && (() => {
             const folded = hoveredBox.node.folded_segments;
             const isFolded = Boolean(folded && folded.length > 1);
-            const tooltipMaxW = isFolded ? 310 : 250;
-            const tooltipEstH = isFolded ? 116 : 86;
             return (
-              <div
-                className="treemap-tooltip"
-                style={{
-                  left: Math.min(cursorPos.x + 14, Math.max(12, size.width - tooltipMaxW)),
-                  top: Math.min(cursorPos.y + 14, Math.max(12, size.height - tooltipEstH)),
-                }}
-              >
+              <div ref={tooltipRef} className="treemap-tooltip">
                 <div className="tooltip-name">
                   {isFolded && folded ? (
                     <>
@@ -427,6 +496,42 @@ export function TreemapCanvas({
       )}
     </div>
   );
+}
+
+function syncCanvasSize(canvas: HTMLCanvasElement, width: number, height: number, dpr: number) {
+  const targetW = Math.max(1, Math.floor(width * dpr));
+  const targetH = Math.max(1, Math.floor(height * dpr));
+  if (canvas.width !== targetW) {
+    canvas.width = targetW;
+  }
+  if (canvas.height !== targetH) {
+    canvas.height = targetH;
+  }
+  const styleW = `${width}px`;
+  const styleH = `${height}px`;
+  if (canvas.style.width !== styleW) {
+    canvas.style.width = styleW;
+  }
+  if (canvas.style.height !== styleH) {
+    canvas.style.height = styleH;
+  }
+}
+
+function computeTooltipCoords(
+  x: number,
+  y: number,
+  box: LayoutBox,
+  stageWidth: number,
+  stageHeight: number,
+): { tx: number; ty: number } {
+  const folded = box.node.folded_segments;
+  const isFolded = Boolean(folded && folded.length > 1);
+  const tooltipMaxW = isFolded ? 310 : 250;
+  const tooltipEstH = isFolded ? 116 : 86;
+  return {
+    tx: Math.min(x + 14, Math.max(12, stageWidth - tooltipMaxW)),
+    ty: Math.min(y + 14, Math.max(12, stageHeight - tooltipEstH)),
+  };
 }
 
 function drawRoundedRect(

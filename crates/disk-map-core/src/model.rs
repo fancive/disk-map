@@ -1,11 +1,153 @@
+use crate::policy::{classify_path_purpose, PathPurpose};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
 
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 3;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 4;
 pub const MAX_TOP_FILES_PER_DIR: usize = 12;
+
+fn default_path_purpose() -> PathPurpose {
+    PathPurpose::General
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileCategory {
+    Video,
+    Audio,
+    Image,
+    ArchiveInstaller,
+    DiskImageVm,
+    ModelWeights,
+    CodeText,
+    Document,
+    BinaryLib,
+    Other,
+}
+
+impl FileCategory {
+    pub const COUNT: usize = 10;
+
+    pub const ALL: [FileCategory; Self::COUNT] = [
+        FileCategory::Video,
+        FileCategory::Audio,
+        FileCategory::Image,
+        FileCategory::ArchiveInstaller,
+        FileCategory::DiskImageVm,
+        FileCategory::ModelWeights,
+        FileCategory::CodeText,
+        FileCategory::Document,
+        FileCategory::BinaryLib,
+        FileCategory::Other,
+    ];
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            FileCategory::Video => 0,
+            FileCategory::Audio => 1,
+            FileCategory::Image => 2,
+            FileCategory::ArchiveInstaller => 3,
+            FileCategory::DiskImageVm => 4,
+            FileCategory::ModelWeights => 5,
+            FileCategory::CodeText => 6,
+            FileCategory::Document => 7,
+            FileCategory::BinaryLib => 8,
+            FileCategory::Other => 9,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryBucket {
+    pub allocated_bytes: u64,
+    pub file_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCategoryStat {
+    pub category: FileCategory,
+    pub allocated_bytes: u64,
+    pub file_count: u64,
+}
+
+/// Zero-allocation file category classification based on ASCII case-insensitive extension.
+#[inline]
+pub fn classify_file_category_bytes(name_bytes: &[u8]) -> FileCategory {
+    let Some(dot) = name_bytes.iter().rposition(|&b| b == b'.') else {
+        return FileCategory::Other;
+    };
+    if dot == 0 || dot + 1 >= name_bytes.len() {
+        return FileCategory::Other;
+    }
+    let ext = &name_bytes[dot + 1..];
+    if ext.len() > 16 {
+        return FileCategory::Other;
+    }
+    let mut lower = [0u8; 16];
+    for (dst, &src) in lower.iter_mut().zip(ext.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    match &lower[..ext.len()] {
+        b"mp4" | b"mov" | b"mkv" | b"avi" | b"webm" | b"m4v" => FileCategory::Video,
+        b"mp3" | b"flac" | b"wav" | b"m4a" | b"aac" | b"ogg" => FileCategory::Audio,
+        b"jpg" | b"jpeg" | b"png" | b"webp" | b"heic" | b"gif" | b"psd" | b"raw" | b"dng"
+        | b"svg" | b"tiff" | b"tif" => FileCategory::Image,
+        b"zip" | b"tar" | b"gz" | b"tgz" | b"bz2" | b"xz" | b"zst" | b"7z" | b"rar" | b"dmg"
+        | b"pkg" | b"xip" | b"whl" => FileCategory::ArchiveInstaller,
+        b"iso" | b"img" | b"qcow2" | b"vmdk" | b"vdi" | b"vhdx" | b"ova" | b"sparsebundle"
+        | b"sparseimage" | b"ipsw" => FileCategory::DiskImageVm,
+        b"gguf" | b"safetensors" | b"pt" | b"pth" | b"onnx" | b"mlx" | b"ckpt" | b"mlmodel"
+        | b"mlpackage" => FileCategory::ModelWeights,
+        b"rs" | b"ts" | b"tsx" | b"js" | b"jsx" | b"py" | b"go" | b"java" | b"c" | b"cc"
+        | b"cpp" | b"h" | b"hpp" | b"swift" | b"m" | b"mm" | b"rb" | b"php" | b"sh" | b"zsh"
+        | b"json" | b"yaml" | b"yml" | b"toml" | b"xml" | b"html" | b"css" | b"scss" | b"md"
+        | b"txt" | b"sql" | b"lock" => FileCategory::CodeText,
+        b"pdf" | b"doc" | b"docx" | b"xls" | b"xlsx" | b"ppt" | b"pptx" | b"pages" | b"numbers"
+        | b"key" | b"epub" | b"csv" => FileCategory::Document,
+        b"dylib" | b"so" | b"a" | b"o" | b"rlib" | b"rmeta" | b"framework" | b"app" | b"wasm"
+        | b"exe" | b"dll" | b"class" | b"jar" | b"bin" => FileCategory::BinaryLib,
+        _ => FileCategory::Other,
+    }
+}
+
+pub fn category_buckets_to_stats(
+    buckets: &[CategoryBucket; FileCategory::COUNT],
+) -> Vec<FileCategoryStat> {
+    let mut stats: Vec<FileCategoryStat> = FileCategory::ALL
+        .iter()
+        .copied()
+        .filter_map(|cat| {
+            let b = buckets[cat.index()];
+            if b.allocated_bytes > 0 || b.file_count > 0 {
+                Some(FileCategoryStat {
+                    category: cat,
+                    allocated_bytes: b.allocated_bytes,
+                    file_count: b.file_count,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    stats.sort_unstable_by(|a, b| {
+        b.allocated_bytes
+            .cmp(&a.allocated_bytes)
+            .then_with(|| b.file_count.cmp(&a.file_count))
+            .then_with(|| a.category.index().cmp(&b.category.index()))
+    });
+    stats
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryKind {
+    Git,
+    OtherItems,
+    LooseFiles,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +224,26 @@ pub struct ApfsContainerLedger {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApfsLocalSnapshot {
+    pub name: String,
+    pub xid: u64,
+    pub date: String,
+    pub purgeable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MountedVolume {
+    pub mount_point: String,
+    pub name: String,
+    pub device: String,
+    pub fs_type: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub is_internal: bool,
+    pub is_data_volume: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhysicalLedger {
     pub physical_device: String,
     pub physical_bytes: u64,
@@ -90,6 +252,8 @@ pub struct PhysicalLedger {
     pub data_volume_used_bytes: Option<u64>,
     pub same_data_volume: bool,
     pub containers: Vec<ApfsContainerLedger>,
+    #[serde(default)]
+    pub local_snapshots: Vec<ApfsLocalSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +266,8 @@ pub struct VolumeSummary {
     pub system_reserved_bytes: u64,
     pub available_bytes: u64,
     pub purgeable_bytes: u64,
+    #[serde(default)]
+    pub scanned_overcount_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +304,14 @@ pub struct ScanSnapshot {
     pub skipped_symlinks: u64,
     pub hardlink_dedup_count: u64,
     #[serde(default)]
+    pub dataless_file_count: u64,
+    #[serde(default)]
+    pub file_categories: Vec<FileCategoryStat>,
+    /// Tracks `nlink > 1` file inodes -> owning `dir_node_id` on `root_dev` so incremental
+    /// refreshes and node expansions preserve cross-directory hardlink deduplication.
+    #[serde(default)]
+    pub hardlink_owners: Vec<(u64, u32)>,
+    #[serde(default)]
     pub cancelled: bool,
 }
 
@@ -173,6 +347,10 @@ pub struct TreemapNodeView {
     pub complete: bool,
     #[serde(default)]
     pub aggregated: bool,
+    #[serde(default = "default_path_purpose")]
+    pub purpose: PathPurpose,
+    #[serde(default)]
+    pub summary_kind: Option<SummaryKind>,
     pub children: Vec<TreemapNodeView>,
 }
 
@@ -188,6 +366,8 @@ pub struct DeepCulprit {
     pub allocated_bytes: u64,
     pub share_pct: f64,
     pub file_count: u64,
+    #[serde(default = "default_path_purpose")]
+    pub purpose: PathPurpose,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +385,10 @@ pub struct DiskRowItem {
     pub complete: bool,
     #[serde(default)]
     pub aggregated: bool,
+    #[serde(default = "default_path_purpose")]
+    pub purpose: PathPurpose,
+    #[serde(default)]
+    pub summary_kind: Option<SummaryKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +437,14 @@ pub struct ViewPayload {
     pub excluded_paths: Vec<ExcludedEntry>,
     #[serde(default)]
     pub ledger: Option<PhysicalLedger>,
+    #[serde(default)]
+    pub dataless_file_count: u64,
+    #[serde(default)]
+    pub file_categories: Vec<FileCategoryStat>,
+    #[serde(default)]
+    pub total_direct_rows: usize,
+    #[serde(default)]
+    pub total_largest_files: usize,
 }
 
 impl ScanSnapshot {
@@ -410,6 +602,61 @@ impl ScanSnapshot {
         false
     }
 
+    /// Compact dead nodes out of the arena in O(N) once tombstones exceed both 1000 nodes
+    /// and 20% of the arena (`dead * 5 >= len`), remapping `id`, `parent`, `children`,
+    /// and `hardlink_owners`.
+    pub fn compact_if_needed(&mut self) -> bool {
+        if self.nodes.is_empty() || !self.nodes[0].alive {
+            return false;
+        }
+        let dead = self.nodes.iter().filter(|n| !n.alive).count();
+        if dead <= 1000 || dead.saturating_mul(5) < self.nodes.len() {
+            return false;
+        }
+
+        let old_len = self.nodes.len();
+        let mut old_to_new: Vec<u32> = vec![u32::MAX; old_len];
+        let mut new_nodes: Vec<DirNode> = Vec::with_capacity(old_len - dead);
+
+        for (old_idx, mut node) in std::mem::take(&mut self.nodes).into_iter().enumerate() {
+            if node.alive {
+                let new_id = new_nodes.len() as u32;
+                old_to_new[old_idx] = new_id;
+                node.id = new_id;
+                new_nodes.push(node);
+            }
+        }
+
+        for node in &mut new_nodes {
+            node.parent = node
+                .parent
+                .and_then(|old_p| old_to_new.get(old_p as usize).copied())
+                .filter(|&id| id != u32::MAX);
+            node.children.retain_mut(|cid| {
+                if let Some(&new_id) = old_to_new.get(*cid as usize) {
+                    if new_id != u32::MAX {
+                        *cid = new_id;
+                        return true;
+                    }
+                }
+                false
+            });
+        }
+
+        self.hardlink_owners.retain_mut(|(_ino, owner_id)| {
+            if let Some(&new_id) = old_to_new.get(*owner_id as usize) {
+                if new_id != u32::MAX {
+                    *owner_id = new_id;
+                    return true;
+                }
+            }
+            false
+        });
+
+        self.nodes = new_nodes;
+        true
+    }
+
     pub fn build_view(&self, node_id: u32, max_depth: usize, volume: VolumeSummary) -> ViewPayload {
         self.build_view_with_ledger(node_id, max_depth, volume, None)
     }
@@ -454,8 +701,13 @@ impl ScanSnapshot {
         crumbs.reverse();
 
         let tree = self.build_treemap_best_first(safe_id, effective_depth, 600);
-        let direct_rows = self.build_direct_rows(safe_id);
+        let (direct_rows, total_direct_rows) = self.build_direct_rows(safe_id);
         let largest_files = self.collect_largest_files(safe_id, 60);
+        let total_largest_files = if largest_files.len() < 60 {
+            largest_files.len()
+        } else {
+            (current.total_file_count.min(usize::MAX as u64) as usize).max(largest_files.len())
+        };
         let deep_culprits = self.collect_deep_culprits(safe_id, 6);
 
         let root_node = &self.nodes[0];
@@ -488,6 +740,10 @@ impl ScanSnapshot {
             summarize_small: self.summarize_small,
             excluded_paths: self.excluded_paths.clone(),
             ledger,
+            dataless_file_count: self.dataless_file_count,
+            file_categories: self.file_categories.clone(),
+            total_direct_rows,
+            total_largest_files,
         }
     }
 
@@ -603,12 +859,14 @@ impl ScanSnapshot {
         }
 
         let root_node = &self.nodes[root_id as usize];
+        let root_view_path = self.node_path(root_id);
+        let root_purpose = classify_path_purpose(Path::new(&root_view_path));
         let root_view = TreemapNodeView {
             key: format!("dir:{}", root_id),
             node_id: Some(root_id),
             name: root_node.name.clone(),
             folded_segments: Vec::new(),
-            path: self.node_path(root_id),
+            path: root_view_path,
             kind: TreeItemKind::Directory,
             allocated_bytes: root_node.total_allocated_bytes,
             file_count: root_node.total_file_count,
@@ -616,6 +874,8 @@ impl ScanSnapshot {
             mtime_secs: root_node.mtime_secs,
             complete: root_node.complete,
             aggregated: false,
+            purpose: root_purpose,
+            summary_kind: None,
             children: Vec::new(),
         };
 
@@ -737,12 +997,14 @@ impl ScanSnapshot {
                             let suppress_children = next_depth >= 1 && child_tail.aggregated;
 
                             let child_idx = arena.len();
+                            let child_path = self.node_path(child_tail_id);
+                            let child_purpose = classify_path_purpose(Path::new(&child_path));
                             arena.push(Some(TreemapNodeView {
                                 key: format!("dir:{}", child_tail_id),
                                 node_id: Some(child_tail_id),
                                 name: display_name,
                                 folded_segments,
-                                path: self.node_path(child_tail_id),
+                                path: child_path,
                                 kind: TreeItemKind::Directory,
                                 allocated_bytes: child_head.total_allocated_bytes,
                                 file_count: child_tail.total_file_count,
@@ -750,6 +1012,8 @@ impl ScanSnapshot {
                                 mtime_secs: child_tail.mtime_secs,
                                 complete: child_head.complete,
                                 aggregated: suppress_children,
+                                purpose: child_purpose,
+                                summary_kind: None,
                                 children: Vec::new(),
                             }));
                             child_indices.push(Vec::new());
@@ -776,6 +1040,7 @@ impl ScanSnapshot {
                                 format!("{}/{}", parent_path, f.name)
                             };
                             let child_idx = arena.len();
+                            let fpurpose = classify_path_purpose(Path::new(&fpath));
                             arena.push(Some(TreemapNodeView {
                                 key: format!("file:{}:{}", task.tail_id, f.name),
                                 node_id: None,
@@ -789,6 +1054,8 @@ impl ScanSnapshot {
                                 mtime_secs: f.mtime_secs,
                                 complete: true,
                                 aggregated: false,
+                                purpose: fpurpose,
+                                summary_kind: None,
                                 children: Vec::new(),
                             }));
                             child_indices.push(Vec::new());
@@ -815,18 +1082,16 @@ impl ScanSnapshot {
                 && (other_bytes >= min_bytes || child_indices[task.tree_idx].is_empty())
             {
                 remaining_budget = remaining_budget.saturating_sub(1);
-                let label = if other_dirs > 0 {
-                    format!(
-                        "{} · 汇总",
-                        if tail_node.name == ".git" {
-                            ".git"
-                        } else {
-                            "其余项目"
-                        }
-                    )
+                let (label, summary_kind) = if other_dirs > 0 {
+                    if tail_node.name == ".git" {
+                        (".git · 汇总".to_string(), SummaryKind::Git)
+                    } else {
+                        ("其余项目 · 汇总".to_string(), SummaryKind::OtherItems)
+                    }
                 } else {
-                    "零散文件 · 汇总".to_string()
+                    ("零散文件 · 汇总".to_string(), SummaryKind::LooseFiles)
                 };
+                let summary_purpose = classify_path_purpose(Path::new(&parent_path));
                 let child_idx = arena.len();
                 arena.push(Some(TreemapNodeView {
                     key: format!("summary:{}", task.tail_id),
@@ -841,6 +1106,8 @@ impl ScanSnapshot {
                     mtime_secs: tail_node.mtime_secs,
                     complete: head_node.complete,
                     aggregated: false,
+                    purpose: summary_purpose,
+                    summary_kind: Some(summary_kind),
                     children: Vec::new(),
                 }));
                 child_indices.push(Vec::new());
@@ -862,7 +1129,7 @@ impl ScanSnapshot {
         arena[0].take().expect("root view must exist")
     }
 
-    fn build_direct_rows(&self, id: u32) -> Vec<DiskRowItem> {
+    fn build_direct_rows(&self, id: u32) -> (Vec<DiskRowItem>, usize) {
         let node = &self.nodes[id as usize];
         let base_path = self.node_path(id);
         let denom = node.total_allocated_bytes.max(1) as f64;
@@ -873,11 +1140,13 @@ impl ScanSnapshot {
                 if !c.alive {
                     continue;
                 }
+                let cpath = self.node_path(cid);
+                let cpurpose = classify_path_purpose(Path::new(&cpath));
                 rows.push(DiskRowItem {
                     key: format!("dir:{}", cid),
                     node_id: Some(cid),
                     name: c.name.clone(),
-                    path: self.node_path(cid),
+                    path: cpath,
                     kind: TreeItemKind::Directory,
                     allocated_bytes: c.total_allocated_bytes,
                     share_pct: (c.total_allocated_bytes as f64 / denom) * 100.0,
@@ -886,6 +1155,8 @@ impl ScanSnapshot {
                     mtime_secs: c.mtime_secs,
                     complete: c.complete,
                     aggregated: c.aggregated,
+                    purpose: cpurpose,
+                    summary_kind: None,
                 });
             }
         }
@@ -895,6 +1166,7 @@ impl ScanSnapshot {
             } else {
                 format!("{}/{}", base_path, f.name)
             };
+            let fpurpose = classify_path_purpose(Path::new(&fpath));
             rows.push(DiskRowItem {
                 key: format!("file:{}:{}", id, f.name),
                 node_id: None,
@@ -908,11 +1180,14 @@ impl ScanSnapshot {
                 mtime_secs: f.mtime_secs,
                 complete: true,
                 aggregated: false,
+                purpose: fpurpose,
+                summary_kind: None,
             });
         }
         rows.sort_unstable_by_key(|a| Reverse(a.allocated_bytes));
+        let total_direct_rows = rows.len();
         rows.truncate(200);
-        rows
+        (rows, total_direct_rows)
     }
 
     pub fn collect_largest_files(&self, root_id: u32, limit: usize) -> Vec<DiskRowItem> {
@@ -1006,6 +1281,7 @@ impl ScanSnapshot {
                 } else {
                     format!("{}/{}", ppath, f.name)
                 };
+                let purpose = classify_path_purpose(Path::new(&full_path));
                 DiskRowItem {
                     key: format!("file:{}:{}", pid, f.name),
                     node_id: None,
@@ -1019,6 +1295,8 @@ impl ScanSnapshot {
                     mtime_secs: f.mtime_secs,
                     complete: true,
                     aggregated: false,
+                    purpose,
+                    summary_kind: None,
                 }
             })
             .collect()
@@ -1202,6 +1480,7 @@ impl ScanSnapshot {
                     }
                     let node = &self.nodes[id as usize];
                     let relative_path = strip_relative_path(&root_path, &full_path);
+                    let purpose = classify_path_purpose(Path::new(&full_path));
                     selected_dir_ids.insert(id);
                     selected.push(DeepCulprit {
                         key: format!("dir:{}", id),
@@ -1214,6 +1493,7 @@ impl ScanSnapshot {
                         allocated_bytes: bytes,
                         share_pct: (bytes as f64 / denom) * 100.0,
                         file_count: node.total_file_count,
+                        purpose,
                     });
                 }
                 CulpritQueueItem::EmitFile {
@@ -1235,6 +1515,7 @@ impl ScanSnapshot {
                         continue;
                     }
                     let relative_path = strip_relative_path(&root_path, &full_path);
+                    let purpose = classify_path_purpose(Path::new(&full_path));
                     selected.push(DeepCulprit {
                         key: format!("file:{}:{}", parent_id, f.name),
                         node_id: None,
@@ -1246,6 +1527,7 @@ impl ScanSnapshot {
                         allocated_bytes: bytes,
                         share_pct: (bytes as f64 / denom) * 100.0,
                         file_count: 1,
+                        purpose,
                     });
                 }
             }

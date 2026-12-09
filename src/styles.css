@@ -920,6 +920,12 @@ input {
   cursor: pointer;
 }
 
+.treemap-canvas-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
 .treemap-empty {
   height: 100%;
   display: flex;
@@ -931,7 +937,10 @@ input {
 
 .treemap-tooltip {
   position: absolute;
+  top: 0;
+  left: 0;
   pointer-events: none;
+  will-change: transform;
   max-width: 304px;
   padding: 8px 11px;
   border-radius: 8px;
@@ -1895,8 +1904,42 @@ input {
   color: var(--danger);
 }
 
+.modal-preflight-warning-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 .modal-preflight-warning-title {
   font-weight: 600;
+  min-width: 0;
+}
+
+.btn-recheck {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 5px;
+  border: 1px solid var(--danger-border);
+  background: var(--bg-surface);
+  color: var(--danger);
+  font-size: 0.75rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.btn-recheck:hover:not(:disabled) {
+  background: var(--danger-bg-hover);
+  border-color: var(--danger-border-hover);
+}
+
+.btn-recheck:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .modal-preflight-warning-detail {
@@ -1905,18 +1948,66 @@ input {
 }
 
 .modal-handle-list {
-  margin: 6px 0 0;
+  margin: 7px 0 0;
   padding-left: 18px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 5px;
   font-variant-numeric: tabular-nums;
 }
 
+.modal-handle-item {
+  min-width: 0;
+}
+
+.modal-handle-proc {
+  font-weight: 500;
+}
+
+.modal-handle-path {
+  font-size: 0.75rem;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .modal-handle-more {
-  margin-top: 4px;
+  margin-top: 5px;
   font-size: 0.75rem;
   opacity: 0.85;
+}
+
+.modal-force-checkbox {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--danger-border);
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.78125rem;
+  line-height: 1.45;
+  color: var(--ink-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.modal-force-checkbox.is-disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.modal-force-checkbox input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  flex-shrink: 0;
+  accent-color: var(--danger);
+  cursor: pointer;
+}
+
+.modal-force-checkbox.is-disabled input[type="checkbox"] {
+  cursor: default;
 }
 
 .modal-preflight-note {

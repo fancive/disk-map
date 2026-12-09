@@ -1,11 +1,12 @@
 use crate::model::{
-    AccessError, BreadcrumbItem, DirNode, DiskRowItem, ExcludedEntry, FileEntry, PhysicalLedger,
-    ScanMode, ScanProgress, ScanSnapshot, TreeItemKind, TreemapNodeView, ViewPayload,
+    category_buckets_to_stats, classify_file_category_bytes, AccessError, BreadcrumbItem,
+    CategoryBucket, DirNode, DiskRowItem, ExcludedEntry, FileCategory, FileEntry, PhysicalLedger,
+    ScanMode, ScanProgress, ScanSnapshot, SummaryKind, TreeItemKind, TreemapNodeView, ViewPayload,
     VolumeSummary, MAX_TOP_FILES_PER_DIR, SNAPSHOT_SCHEMA_VERSION,
 };
 use crate::policy::{
-    build_exclusions, exclusion_reason, is_known_small_file_component, should_aggregate_dir,
-    SMALL_FILE_BYTES,
+    build_exclusions, classify_path_purpose, exclusion_reason, is_known_small_file_component,
+    should_aggregate_dir, SMALL_FILE_BYTES,
 };
 use crossbeam_deque::{Injector, Steal, Worker};
 use rustc_hash::FxHashSet;
@@ -14,8 +15,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 64-way sharded inode set for low-contention hardlink and visited-dir tracking
 /// within a single volume (`dev_id == root_dev`).
@@ -42,6 +43,17 @@ impl ShardedInodeSet {
     }
 }
 
+#[inline]
+fn merge_category_buckets(
+    dst: &mut [CategoryBucket; FileCategory::COUNT],
+    src: &[CategoryBucket; FileCategory::COUNT],
+) {
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        d.allocated_bytes = d.allocated_bytes.saturating_add(s.allocated_bytes);
+        d.file_count = d.file_count.saturating_add(s.file_count);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FastSubtreeSummary {
     pub allocated_bytes: u64,
@@ -50,6 +62,9 @@ pub struct FastSubtreeSummary {
     pub hardlink_dedup_count: u64,
     pub skipped_symlinks: u64,
     pub skipped_other_volumes: u64,
+    pub dataless_file_count: u64,
+    pub category_buckets: [CategoryBucket; FileCategory::COUNT],
+    pub owned_hardlinks: Vec<u64>,
     pub errors: Vec<AccessError>,
     pub complete: bool,
 }
@@ -62,6 +77,9 @@ struct FastSingleDirScan {
     hardlink_dedup_count: u64,
     skipped_symlinks: u64,
     skipped_other_volumes: u64,
+    dataless_file_count: u64,
+    category_buckets: [CategoryBucket; FileCategory::COUNT],
+    owned_hardlinks: Vec<u64>,
     errors: Vec<AccessError>,
     complete: bool,
 }
@@ -108,30 +126,294 @@ pub struct DirDirectScan {
     pub skipped_other_volumes: u64,
     pub skipped_symlinks: u64,
     pub hardlink_dedup_count: u64,
+    pub dataless_file_count: u64,
+    pub category_buckets: [CategoryBucket; FileCategory::COUNT],
+    pub owned_hardlinks: Vec<u64>,
     pub complete: bool,
+}
+
+pub(crate) mod bulk_parser {
+    pub(crate) const ATTR_CMN_NAME: u32 = 0x0000_0001;
+    pub(crate) const ATTR_CMN_DEVID: u32 = 0x0000_0002;
+    pub(crate) const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+    pub(crate) const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
+    /// From macOS SDK `<sys/attr.h>`: `ATTR_CMN_FLAGS = 0x00040000` (between `MODTIME` and `FILEID`).
+    pub(crate) const ATTR_CMN_FLAGS: u32 = 0x0004_0000;
+    pub(crate) const ATTR_CMN_FILEID: u32 = 0x0200_0000;
+    pub(crate) const ATTR_CMN_ERROR: u32 = 0x2000_0000;
+    pub(crate) const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+
+    pub(crate) const ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001;
+    pub(crate) const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
+    pub(crate) const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
+
+    /// From macOS SDK `<sys/stat.h>`: `SF_DATALESS = 0x40000000`.
+    pub(crate) const SF_DATALESS: u32 = 0x4000_0000;
+
+    pub(crate) const VREG: u32 = 1;
+    pub(crate) const VDIR: u32 = 2;
+    pub(crate) const VLNK: u32 = 5;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct AttributeSet {
+        pub(crate) commonattr: u32,
+        pub(crate) volattr: u32,
+        pub(crate) dirattr: u32,
+        pub(crate) fileattr: u32,
+        pub(crate) forkattr: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct AttrReference {
+        pub(crate) data_offset: i32,
+        pub(crate) length: u32,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct BulkEntry<'a> {
+        pub(crate) name_bytes: &'a [u8],
+        pub(crate) dev_id: u64,
+        pub(crate) obj_type: u32,
+        pub(crate) mtime_secs: i64,
+        pub(crate) flags: u32,
+        pub(crate) file_id: u64,
+        pub(crate) entry_err: u32,
+        pub(crate) link_count: u32,
+        pub(crate) alloc_size: u64,
+        pub(crate) data_len: u64,
+    }
+
+    #[inline]
+    fn strip_nul(slice: &[u8]) -> &[u8] {
+        match slice.iter().position(|&b| b == 0) {
+            Some(pos) => &slice[..pos],
+            None => slice,
+        }
+    }
+
+    #[inline]
+    fn read_unaligned_checked<T: Copy>(
+        buf: &[u8],
+        cursor: &mut usize,
+        entry_end: usize,
+    ) -> Option<T> {
+        let size = std::mem::size_of::<T>();
+        let next = cursor.checked_add(size)?;
+        if next > entry_end || next > buf.len() {
+            return None;
+        }
+        // SAFETY: `cursor..next` is strictly within `buf[..entry_end]` and `entry_end <= buf.len()`.
+        let value = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(*cursor) as *const T) };
+        *cursor = next;
+        Some(value)
+    }
+
+    pub(crate) struct BulkEntryReader<'a> {
+        buf: &'a [u8],
+        remaining: usize,
+        offset: usize,
+        root_dev: u64,
+    }
+
+    impl<'a> BulkEntryReader<'a> {
+        #[inline]
+        pub(crate) fn new(buf: &'a [u8], count: usize, root_dev: u64) -> Self {
+            Self {
+                buf,
+                remaining: count,
+                offset: 0,
+                root_dev,
+            }
+        }
+    }
+
+    impl<'a> Iterator for BulkEntryReader<'a> {
+        type Item = BulkEntry<'a>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            while self.remaining > 0 {
+                self.remaining -= 1;
+
+                let entry_start = self.offset;
+                let mut header_cursor = entry_start;
+                let Some(raw_len) =
+                    read_unaligned_checked::<u32>(self.buf, &mut header_cursor, self.buf.len())
+                else {
+                    self.remaining = 0;
+                    return None;
+                };
+                let entry_len = raw_len as usize;
+                if entry_len < 4 {
+                    self.remaining = 0;
+                    return None;
+                }
+                let Some(entry_end) = entry_start.checked_add(entry_len) else {
+                    self.remaining = 0;
+                    return None;
+                };
+                if entry_end > self.buf.len() {
+                    self.remaining = 0;
+                    return None;
+                }
+                self.offset = entry_end;
+
+                let mut cursor = entry_start + 4;
+                let Some(returned) =
+                    read_unaligned_checked::<AttributeSet>(self.buf, &mut cursor, entry_end)
+                else {
+                    continue;
+                };
+
+                let mut name_slice: Option<&'a [u8]> = None;
+                let mut dev_id: u64 = self.root_dev;
+                let mut obj_type: u32 = 0;
+                let mut mtime_secs: i64 = 0;
+                let mut flags: u32 = 0;
+                let mut file_id: u64 = 0;
+                let mut entry_err: u32 = 0;
+
+                if returned.commonattr & ATTR_CMN_NAME != 0 {
+                    let ref_pos = cursor;
+                    let Some(aref) =
+                        read_unaligned_checked::<AttrReference>(self.buf, &mut cursor, entry_end)
+                    else {
+                        continue;
+                    };
+                    let Some(name_start_isize) =
+                        (ref_pos as isize).checked_add(aref.data_offset as isize)
+                    else {
+                        continue;
+                    };
+                    if name_start_isize < entry_start as isize || (aref.length as usize) > entry_len
+                    {
+                        continue;
+                    }
+                    let name_start = name_start_isize as usize;
+                    let Some(name_end) = name_start.checked_add(aref.length as usize) else {
+                        continue;
+                    };
+                    if name_end > entry_end || name_end > self.buf.len() {
+                        continue;
+                    }
+                    name_slice = Some(strip_nul(&self.buf[name_start..name_end]));
+                }
+                if returned.commonattr & ATTR_CMN_DEVID != 0 {
+                    let Some(d) = read_unaligned_checked::<i32>(self.buf, &mut cursor, entry_end)
+                    else {
+                        continue;
+                    };
+                    dev_id = d as u32 as u64;
+                }
+                if returned.commonattr & ATTR_CMN_OBJTYPE != 0 {
+                    let Some(ot) = read_unaligned_checked::<u32>(self.buf, &mut cursor, entry_end)
+                    else {
+                        continue;
+                    };
+                    obj_type = ot;
+                }
+                if returned.commonattr & ATTR_CMN_MODTIME != 0 {
+                    let Some(ts) =
+                        read_unaligned_checked::<libc::timespec>(self.buf, &mut cursor, entry_end)
+                    else {
+                        continue;
+                    };
+                    mtime_secs = ts.tv_sec;
+                }
+                if returned.commonattr & ATTR_CMN_FLAGS != 0 {
+                    let Some(f) = read_unaligned_checked::<u32>(self.buf, &mut cursor, entry_end)
+                    else {
+                        continue;
+                    };
+                    flags = f;
+                }
+                if returned.commonattr & ATTR_CMN_FILEID != 0 {
+                    let Some(fid) = read_unaligned_checked::<u64>(self.buf, &mut cursor, entry_end)
+                    else {
+                        continue;
+                    };
+                    file_id = fid;
+                }
+                if returned.commonattr & ATTR_CMN_ERROR != 0 {
+                    let Some(err) = read_unaligned_checked::<u32>(self.buf, &mut cursor, entry_end)
+                    else {
+                        continue;
+                    };
+                    entry_err = err;
+                }
+
+                let mut link_count: u32 = 1;
+                let mut alloc_size: u64 = 0;
+                let mut data_len: u64 = 0;
+
+                if returned.fileattr & ATTR_FILE_LINKCOUNT != 0 {
+                    let Some(lc) = read_unaligned_checked::<u32>(self.buf, &mut cursor, entry_end)
+                    else {
+                        continue;
+                    };
+                    link_count = lc;
+                }
+                if returned.fileattr & ATTR_FILE_ALLOCSIZE != 0 {
+                    let Some(v) = read_unaligned_checked::<i64>(self.buf, &mut cursor, entry_end)
+                    else {
+                        continue;
+                    };
+                    alloc_size = v.max(0) as u64;
+                }
+                if returned.fileattr & ATTR_FILE_DATALENGTH != 0 {
+                    let Some(v) = read_unaligned_checked::<i64>(self.buf, &mut cursor, entry_end)
+                    else {
+                        continue;
+                    };
+                    data_len = v.max(0) as u64;
+                }
+
+                let Some(name_bytes) = name_slice else {
+                    continue;
+                };
+
+                return Some(BulkEntry {
+                    name_bytes,
+                    dev_id,
+                    obj_type,
+                    mtime_secs,
+                    flags,
+                    file_id,
+                    entry_err,
+                    link_count,
+                    alloc_size,
+                    data_len,
+                });
+            }
+            None
+        }
+    }
+
+    pub(crate) fn parse_bulk_entries<'a>(
+        buf: &'a [u8],
+        count: usize,
+        root_dev: u64,
+        mut on_entry: impl FnMut(BulkEntry<'a>),
+    ) {
+        for entry in BulkEntryReader::new(buf, count, root_dev) {
+            on_entry(entry);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 mod macos_bulk {
+    use super::bulk_parser::{
+        parse_bulk_entries, ATTR_CMN_DEVID, ATTR_CMN_ERROR, ATTR_CMN_FILEID, ATTR_CMN_FLAGS,
+        ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE, ATTR_CMN_RETURNED_ATTRS,
+        ATTR_FILE_ALLOCSIZE, ATTR_FILE_DATALENGTH, ATTR_FILE_LINKCOUNT, SF_DATALESS, VDIR, VLNK,
+        VREG,
+    };
     use super::*;
 
     const ATTR_BIT_MAP_COUNT: u16 = 5;
-    const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
-    const ATTR_CMN_NAME: u32 = 0x0000_0001;
-    const ATTR_CMN_DEVID: u32 = 0x0000_0002;
-    const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
-    const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
-    const ATTR_CMN_FILEID: u32 = 0x0200_0000;
-    const ATTR_CMN_ERROR: u32 = 0x2000_0000;
-
-    const ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001;
-    const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
-    const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
-
     const FSOPT_NOFOLLOW: u64 = 0x1;
-    const VREG: u32 = 1;
-    const VDIR: u32 = 2;
-    const VLNK: u32 = 5;
     const MAX_OPEN_FDS: usize = 64;
 
     #[repr(C)]
@@ -145,23 +427,6 @@ mod macos_bulk {
         forkattr: u32,
     }
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct AttributeSet {
-        commonattr: u32,
-        volattr: u32,
-        dirattr: u32,
-        fileattr: u32,
-        forkattr: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct AttrReference {
-        data_offset: i32,
-        length: u32,
-    }
-
     extern "C" {
         fn getattrlistbulk(
             dirfd: libc::c_int,
@@ -170,14 +435,6 @@ mod macos_bulk {
             buf_size: libc::size_t,
             options: u64,
         ) -> libc::c_int;
-    }
-
-    #[inline]
-    fn strip_nul(slice: &[u8]) -> &[u8] {
-        match slice.iter().position(|&b| b == 0) {
-            Some(pos) => &slice[..pos],
-            None => slice,
-        }
     }
 
     pub fn scan_dir_entries(
@@ -197,6 +454,9 @@ mod macos_bulk {
             skipped_other_volumes: 0,
             skipped_symlinks: 0,
             hardlink_dedup_count: 0,
+            dataless_file_count: 0,
+            category_buckets: [CategoryBucket::default(); FileCategory::COUNT],
+            owned_hardlinks: Vec::new(),
             complete: true,
         };
 
@@ -235,6 +495,7 @@ mod macos_bulk {
                 | ATTR_CMN_DEVID
                 | ATTR_CMN_OBJTYPE
                 | ATTR_CMN_MODTIME
+                | ATTR_CMN_FLAGS
                 | ATTR_CMN_FILEID
                 | ATTR_CMN_ERROR,
             volattr: 0,
@@ -269,148 +530,68 @@ mod macos_bulk {
                 break;
             }
 
-            let count = ret as usize;
-            let mut offset = 0usize;
-            for _ in 0..count {
-                if offset + 4 > buf.len() {
-                    break;
-                }
-                let entry_start = offset;
-                let entry_len = unsafe {
-                    std::ptr::read_unaligned(buf.as_ptr().add(entry_start) as *const u32)
-                } as usize;
-                if entry_len == 0 || entry_start + entry_len > buf.len() {
-                    break;
-                }
-                offset += entry_len;
-
-                let mut cursor = entry_start + 4;
-                if cursor + std::mem::size_of::<AttributeSet>() > entry_start + entry_len {
-                    continue;
-                }
-                let returned = unsafe {
-                    std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const AttributeSet)
-                };
-                cursor += std::mem::size_of::<AttributeSet>();
-
-                let mut name_slice: Option<&[u8]> = None;
-                let mut dev_id: u64 = root_dev;
-                let mut obj_type: u32 = 0;
-                let mut mtime_secs: i64 = 0;
-                let mut file_id: u64 = 0;
-                let mut entry_err: u32 = 0;
-
-                if returned.commonattr & ATTR_CMN_NAME != 0 {
-                    let ref_pos = cursor;
-                    let aref = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const AttrReference)
-                    };
-                    cursor += std::mem::size_of::<AttrReference>();
-                    let name_start = (ref_pos as isize + aref.data_offset as isize) as usize;
-                    let name_end = name_start.saturating_add(aref.length as usize);
-                    if name_start >= entry_start && name_end <= entry_start + entry_len {
-                        name_slice = Some(strip_nul(&buf[name_start..name_end]));
-                    }
-                }
-                if returned.commonattr & ATTR_CMN_DEVID != 0 {
-                    let d =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i32) };
-                    dev_id = d as u32 as u64;
-                    cursor += 4;
-                }
-                if returned.commonattr & ATTR_CMN_OBJTYPE != 0 {
-                    obj_type =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
-                    cursor += 4;
-                }
-                if returned.commonattr & ATTR_CMN_MODTIME != 0 {
-                    let ts = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const libc::timespec)
-                    };
-                    mtime_secs = ts.tv_sec as i64;
-                    cursor += std::mem::size_of::<libc::timespec>();
-                }
-                if returned.commonattr & ATTR_CMN_FILEID != 0 {
-                    file_id =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u64) };
-                    cursor += 8;
-                }
-                if returned.commonattr & ATTR_CMN_ERROR != 0 {
-                    entry_err =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
-                    cursor += 4;
-                }
-
-                let mut link_count: u32 = 1;
-                let mut alloc_size: u64 = 0;
-                let mut data_len: u64 = 0;
-
-                if returned.fileattr & ATTR_FILE_LINKCOUNT != 0 {
-                    link_count =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
-                    cursor += 4;
-                }
-                if returned.fileattr & ATTR_FILE_ALLOCSIZE != 0 {
-                    let v =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i64) };
-                    alloc_size = v.max(0) as u64;
-                    cursor += 8;
-                }
-                if returned.fileattr & ATTR_FILE_DATALENGTH != 0 {
-                    let v =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i64) };
-                    data_len = v.max(0) as u64;
-                    let _ = cursor;
-                }
-
-                let Some(name_bytes) = name_slice else {
-                    continue;
-                };
+            parse_bulk_entries(buf, ret as usize, root_dev, |entry| {
+                let name_bytes = entry.name_bytes;
                 if name_bytes == b"." || name_bytes == b".." {
-                    continue;
+                    return;
                 }
 
-                if entry_err != 0 {
+                if entry.entry_err != 0 {
                     out.complete = false;
                     let child_path = dir_path.join(OsStr::from_bytes(name_bytes));
-                    let err = std::io::Error::from_raw_os_error(entry_err as i32);
+                    let err = std::io::Error::from_raw_os_error(entry.entry_err as i32);
                     out.errors.push(AccessError {
                         path: child_path.display().to_string(),
-                        reason: classify_errno(Some(entry_err as i32)),
+                        reason: classify_errno(Some(entry.entry_err as i32)),
                         detail: err.to_string(),
                     });
-                    continue;
+                    return;
                 }
 
-                if dev_id != root_dev {
+                if entry.dev_id != root_dev {
                     out.skipped_other_volumes += 1;
-                    continue;
+                    return;
                 }
 
-                match obj_type {
+                match entry.obj_type {
                     VREG => {
                         out.direct_file_count = out.direct_file_count.saturating_add(1);
-                        if alloc_size <= SMALL_FILE_BYTES {
+                        if entry.alloc_size <= SMALL_FILE_BYTES {
                             out.small_file_count = out.small_file_count.saturating_add(1);
                         }
-                        if link_count > 1 && file_id != 0 && !hardlinks.insert(file_id) {
-                            out.hardlink_dedup_count += 1;
-                            continue;
+                        if entry.flags & SF_DATALESS != 0 {
+                            out.dataless_file_count = out.dataless_file_count.saturating_add(1);
+                        }
+                        let cat_idx = classify_file_category_bytes(name_bytes).index();
+                        out.category_buckets[cat_idx].file_count =
+                            out.category_buckets[cat_idx].file_count.saturating_add(1);
+
+                        if entry.link_count > 1 && entry.file_id != 0 {
+                            if !hardlinks.insert(entry.file_id) {
+                                out.hardlink_dedup_count += 1;
+                                return;
+                            }
+                            out.owned_hardlinks.push(entry.file_id);
                         }
                         out.self_allocated_bytes =
-                            out.self_allocated_bytes.saturating_add(alloc_size);
-                        if alloc_size > 0
+                            out.self_allocated_bytes.saturating_add(entry.alloc_size);
+                        out.category_buckets[cat_idx].allocated_bytes = out.category_buckets
+                            [cat_idx]
+                            .allocated_bytes
+                            .saturating_add(entry.alloc_size);
+
+                        if entry.alloc_size > 0
                             && (out.top_files.len() < MAX_TOP_FILES_PER_DIR
-                                || alloc_size > min_top_bytes)
+                                || entry.alloc_size > min_top_bytes)
                         {
                             let name = String::from_utf8_lossy(name_bytes).into_owned();
                             insert_top_file(
                                 &mut out.top_files,
                                 FileEntry {
                                     name,
-                                    allocated_bytes: alloc_size,
-                                    logical_bytes: data_len,
-                                    mtime_secs,
+                                    allocated_bytes: entry.alloc_size,
+                                    logical_bytes: entry.data_len,
+                                    mtime_secs: entry.mtime_secs,
                                 },
                             );
                             if out.top_files.len() == MAX_TOP_FILES_PER_DIR {
@@ -425,9 +606,9 @@ mod macos_bulk {
                     }
                     VDIR => {
                         if let Some(visited) = visited_dirs {
-                            if file_id != 0 && !visited.insert(file_id) {
+                            if entry.file_id != 0 && !visited.insert(entry.file_id) {
                                 // Avoid firmlink / directory hardlink cycles.
-                                continue;
+                                return;
                             }
                         }
                         let name = String::from_utf8_lossy(name_bytes).into_owned();
@@ -435,9 +616,9 @@ mod macos_bulk {
                         out.subdirs.push(RawSubdir {
                             name,
                             path: child_path,
-                            dev: dev_id,
-                            ino: file_id,
-                            mtime_secs,
+                            dev: entry.dev_id,
+                            ino: entry.file_id,
+                            mtime_secs: entry.mtime_secs,
                         });
                     }
                     VLNK => {
@@ -445,7 +626,7 @@ mod macos_bulk {
                     }
                     _ => {}
                 }
-            }
+            });
         }
 
         unsafe {
@@ -503,6 +684,7 @@ mod macos_bulk {
                 | ATTR_CMN_NAME
                 | ATTR_CMN_DEVID
                 | ATTR_CMN_OBJTYPE
+                | ATTR_CMN_FLAGS
                 | ATTR_CMN_FILEID
                 | ATTR_CMN_ERROR,
             volattr: 0,
@@ -537,124 +719,58 @@ mod macos_bulk {
                 break;
             }
 
-            let count = ret as usize;
-            let mut offset = 0usize;
-            for _ in 0..count {
-                if offset + 4 > buf.len() {
-                    break;
-                }
-                let entry_start = offset;
-                let entry_len = unsafe {
-                    std::ptr::read_unaligned(buf.as_ptr().add(entry_start) as *const u32)
-                } as usize;
-                if entry_len == 0 || entry_start + entry_len > buf.len() {
-                    break;
-                }
-                offset += entry_len;
-
-                let mut cursor = entry_start + 4;
-                if cursor + std::mem::size_of::<AttributeSet>() > entry_start + entry_len {
-                    continue;
-                }
-                let returned = unsafe {
-                    std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const AttributeSet)
-                };
-                cursor += std::mem::size_of::<AttributeSet>();
-
-                let mut name_slice: Option<&[u8]> = None;
-                let mut dev_id: u64 = root_dev;
-                let mut obj_type: u32 = 0;
-                let mut file_id: u64 = 0;
-                let mut entry_err: u32 = 0;
-
-                if returned.commonattr & ATTR_CMN_NAME != 0 {
-                    let ref_pos = cursor;
-                    let aref = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const AttrReference)
-                    };
-                    cursor += std::mem::size_of::<AttrReference>();
-                    let name_start = (ref_pos as isize + aref.data_offset as isize) as usize;
-                    let name_end = name_start.saturating_add(aref.length as usize);
-                    if name_start >= entry_start && name_end <= entry_start + entry_len {
-                        name_slice = Some(strip_nul(&buf[name_start..name_end]));
-                    }
-                }
-                if returned.commonattr & ATTR_CMN_DEVID != 0 {
-                    let d =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i32) };
-                    dev_id = d as u32 as u64;
-                    cursor += 4;
-                }
-                if returned.commonattr & ATTR_CMN_OBJTYPE != 0 {
-                    obj_type =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
-                    cursor += 4;
-                }
-                if returned.commonattr & ATTR_CMN_FILEID != 0 {
-                    file_id =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u64) };
-                    cursor += 8;
-                }
-                if returned.commonattr & ATTR_CMN_ERROR != 0 {
-                    entry_err =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
-                    cursor += 4;
-                }
-
-                let mut link_count: u32 = 1;
-                let mut alloc_size: u64 = 0;
-
-                if returned.fileattr & ATTR_FILE_LINKCOUNT != 0 {
-                    link_count =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
-                    cursor += 4;
-                }
-                if returned.fileattr & ATTR_FILE_ALLOCSIZE != 0 {
-                    let v =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i64) };
-                    alloc_size = v.max(0) as u64;
-                    let _ = cursor;
-                }
-
-                let Some(name_bytes) = name_slice else {
-                    continue;
-                };
+            parse_bulk_entries(buf, ret as usize, root_dev, |entry| {
+                let name_bytes = entry.name_bytes;
                 if name_bytes == b"." || name_bytes == b".." {
-                    continue;
+                    return;
                 }
 
-                if entry_err != 0 {
+                if entry.entry_err != 0 {
                     out.complete = false;
                     if out.errors.len() < 10_000 {
                         let child_path = dir_path.join(OsStr::from_bytes(name_bytes));
-                        let err = std::io::Error::from_raw_os_error(entry_err as i32);
+                        let err = std::io::Error::from_raw_os_error(entry.entry_err as i32);
                         out.errors.push(AccessError {
                             path: child_path.display().to_string(),
-                            reason: classify_errno(Some(entry_err as i32)),
+                            reason: classify_errno(Some(entry.entry_err as i32)),
                             detail: err.to_string(),
                         });
                     }
-                    continue;
+                    return;
                 }
 
-                if dev_id != root_dev {
+                if entry.dev_id != root_dev {
                     out.skipped_other_volumes += 1;
-                    continue;
+                    return;
                 }
 
-                match obj_type {
+                match entry.obj_type {
                     VREG => {
                         out.file_count = out.file_count.saturating_add(1);
-                        if link_count > 1 && file_id != 0 && !hardlinks.insert(file_id) {
-                            out.hardlink_dedup_count += 1;
-                            continue;
+                        if entry.flags & SF_DATALESS != 0 {
+                            out.dataless_file_count = out.dataless_file_count.saturating_add(1);
                         }
-                        out.allocated_bytes = out.allocated_bytes.saturating_add(alloc_size);
+                        let cat_idx = classify_file_category_bytes(name_bytes).index();
+                        out.category_buckets[cat_idx].file_count =
+                            out.category_buckets[cat_idx].file_count.saturating_add(1);
+
+                        if entry.link_count > 1 && entry.file_id != 0 {
+                            if !hardlinks.insert(entry.file_id) {
+                                out.hardlink_dedup_count += 1;
+                                return;
+                            }
+                            out.owned_hardlinks.push(entry.file_id);
+                        }
+                        out.allocated_bytes = out.allocated_bytes.saturating_add(entry.alloc_size);
+                        out.category_buckets[cat_idx].allocated_bytes = out.category_buckets
+                            [cat_idx]
+                            .allocated_bytes
+                            .saturating_add(entry.alloc_size);
                     }
                     VDIR => {
                         if let Some(visited) = visited_dirs {
-                            if file_id != 0 && !visited.insert(file_id) {
-                                continue;
+                            if entry.file_id != 0 && !visited.insert(entry.file_id) {
+                                return;
                             }
                         }
                         out.subdirs
@@ -665,7 +781,7 @@ mod macos_bulk {
                     }
                     _ => {}
                 }
-            }
+            });
         }
 
         unsafe {
@@ -721,6 +837,7 @@ mod macos_bulk {
                 | ATTR_CMN_NAME
                 | ATTR_CMN_DEVID
                 | ATTR_CMN_OBJTYPE
+                | ATTR_CMN_FLAGS
                 | ATTR_CMN_FILEID
                 | ATTR_CMN_ERROR,
             volattr: 0,
@@ -762,123 +879,57 @@ mod macos_bulk {
                 break;
             }
 
-            let count = ret as usize;
-            let mut offset = 0usize;
-            for _ in 0..count {
-                if offset + 4 > buf.len() {
-                    break;
-                }
-                let entry_start = offset;
-                let entry_len = unsafe {
-                    std::ptr::read_unaligned(buf.as_ptr().add(entry_start) as *const u32)
-                } as usize;
-                if entry_len == 0 || entry_start + entry_len > buf.len() {
-                    break;
-                }
-                offset += entry_len;
-
-                let mut cursor = entry_start + 4;
-                if cursor + std::mem::size_of::<AttributeSet>() > entry_start + entry_len {
-                    continue;
-                }
-                let returned = unsafe {
-                    std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const AttributeSet)
-                };
-                cursor += std::mem::size_of::<AttributeSet>();
-
-                let mut name_slice: Option<&[u8]> = None;
-                let mut dev_id: u64 = root_dev;
-                let mut obj_type: u32 = 0;
-                let mut file_id: u64 = 0;
-                let mut entry_err: u32 = 0;
-
-                if returned.commonattr & ATTR_CMN_NAME != 0 {
-                    let ref_pos = cursor;
-                    let aref = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const AttrReference)
-                    };
-                    cursor += std::mem::size_of::<AttrReference>();
-                    let name_start = (ref_pos as isize + aref.data_offset as isize) as usize;
-                    let name_end = name_start.saturating_add(aref.length as usize);
-                    if name_start >= entry_start && name_end <= entry_start + entry_len {
-                        name_slice = Some(strip_nul(&buf[name_start..name_end]));
-                    }
-                }
-                if returned.commonattr & ATTR_CMN_DEVID != 0 {
-                    let d =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i32) };
-                    dev_id = d as u32 as u64;
-                    cursor += 4;
-                }
-                if returned.commonattr & ATTR_CMN_OBJTYPE != 0 {
-                    obj_type =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
-                    cursor += 4;
-                }
-                if returned.commonattr & ATTR_CMN_FILEID != 0 {
-                    file_id =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u64) };
-                    cursor += 8;
-                }
-                if returned.commonattr & ATTR_CMN_ERROR != 0 {
-                    entry_err =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
-                    cursor += 4;
-                }
-
-                let mut link_count: u32 = 1;
-                let mut alloc_size: u64 = 0;
-
-                if returned.fileattr & ATTR_FILE_LINKCOUNT != 0 {
-                    link_count =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
-                    cursor += 4;
-                }
-                if returned.fileattr & ATTR_FILE_ALLOCSIZE != 0 {
-                    let v =
-                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i64) };
-                    alloc_size = v.max(0) as u64;
-                    let _ = cursor;
-                }
-
-                let Some(name_bytes) = name_slice else {
-                    continue;
-                };
+            parse_bulk_entries(buf, ret as usize, root_dev, |entry| {
+                let name_bytes = entry.name_bytes;
                 if name_bytes == b"." || name_bytes == b".." {
-                    continue;
+                    return;
                 }
 
-                if entry_err != 0 {
+                if entry.entry_err != 0 {
                     out.complete = false;
                     if out.errors.len() < 10_000 {
-                        let err = std::io::Error::from_raw_os_error(entry_err as i32);
+                        let err = std::io::Error::from_raw_os_error(entry.entry_err as i32);
                         out.errors.push(AccessError {
                             path: make_path(Some(name_bytes)).display().to_string(),
-                            reason: classify_errno(Some(entry_err as i32)),
+                            reason: classify_errno(Some(entry.entry_err as i32)),
                             detail: err.to_string(),
                         });
                     }
-                    continue;
+                    return;
                 }
 
-                if dev_id != root_dev {
+                if entry.dev_id != root_dev {
                     out.skipped_other_volumes += 1;
-                    continue;
+                    return;
                 }
 
-                match obj_type {
+                match entry.obj_type {
                     VREG => {
                         out.file_count = out.file_count.saturating_add(1);
-                        if link_count > 1 && file_id != 0 && !hardlinks.insert(file_id) {
-                            out.hardlink_dedup_count += 1;
-                            continue;
+                        if entry.flags & SF_DATALESS != 0 {
+                            out.dataless_file_count = out.dataless_file_count.saturating_add(1);
                         }
-                        out.allocated_bytes = out.allocated_bytes.saturating_add(alloc_size);
+                        let cat_idx = classify_file_category_bytes(name_bytes).index();
+                        out.category_buckets[cat_idx].file_count =
+                            out.category_buckets[cat_idx].file_count.saturating_add(1);
+
+                        if entry.link_count > 1 && entry.file_id != 0 {
+                            if !hardlinks.insert(entry.file_id) {
+                                out.hardlink_dedup_count += 1;
+                                return;
+                            }
+                            out.owned_hardlinks.push(entry.file_id);
+                        }
+                        out.allocated_bytes = out.allocated_bytes.saturating_add(entry.alloc_size);
+                        out.category_buckets[cat_idx].allocated_bytes = out.category_buckets
+                            [cat_idx]
+                            .allocated_bytes
+                            .saturating_add(entry.alloc_size);
                     }
                     VDIR => {
                         if let Some(visited) = visited_dirs {
-                            if file_id != 0 && !visited.insert(file_id) {
-                                continue;
+                            if entry.file_id != 0 && !visited.insert(entry.file_id) {
+                                return;
                             }
                         }
                         out.dir_count = out.dir_count.saturating_add(1);
@@ -891,7 +942,7 @@ mod macos_bulk {
                     }
                     _ => {}
                 }
-            }
+            });
         }
     }
 
@@ -1138,6 +1189,9 @@ mod fallback_scan {
             skipped_other_volumes: 0,
             skipped_symlinks: 0,
             hardlink_dedup_count: 0,
+            dataless_file_count: 0,
+            category_buckets: [CategoryBucket::default(); FileCategory::COUNT],
+            owned_hardlinks: Vec::new(),
             complete: true,
         };
         let entries = match fs::read_dir(dir_path) {
@@ -1195,13 +1249,20 @@ mod fallback_scan {
                 if alloc <= SMALL_FILE_BYTES {
                     out.small_file_count = out.small_file_count.saturating_add(1);
                 }
+                let cat_idx = classify_file_category_bytes(name.as_bytes()).index();
+                out.category_buckets[cat_idx].file_count =
+                    out.category_buckets[cat_idx].file_count.saturating_add(1);
                 if meta.nlink() > 1 && meta.ino() != 0 {
                     if !hardlinks.insert(meta.ino()) {
                         out.hardlink_dedup_count += 1;
                         continue;
                     }
+                    out.owned_hardlinks.push(meta.ino());
                 }
                 out.self_allocated_bytes = out.self_allocated_bytes.saturating_add(alloc);
+                out.category_buckets[cat_idx].allocated_bytes = out.category_buckets[cat_idx]
+                    .allocated_bytes
+                    .saturating_add(alloc);
                 insert_top_file(
                     &mut out.top_files,
                     FileEntry {
@@ -1276,13 +1337,20 @@ mod fallback_scan {
             } else if ft.is_file() {
                 let alloc = meta.blocks().saturating_mul(512);
                 out.file_count = out.file_count.saturating_add(1);
+                let cat_idx = classify_file_category_bytes(entry.file_name().as_bytes()).index();
+                out.category_buckets[cat_idx].file_count =
+                    out.category_buckets[cat_idx].file_count.saturating_add(1);
                 if meta.nlink() > 1 && meta.ino() != 0 {
                     if !hardlinks.insert(meta.ino()) {
                         out.hardlink_dedup_count += 1;
                         continue;
                     }
+                    out.owned_hardlinks.push(meta.ino());
                 }
                 out.allocated_bytes = out.allocated_bytes.saturating_add(alloc);
+                out.category_buckets[cat_idx].allocated_bytes = out.category_buckets[cat_idx]
+                    .allocated_bytes
+                    .saturating_add(alloc);
             }
         }
         out
@@ -1358,13 +1426,21 @@ mod fallback_scan {
                 } else if ft.is_file() {
                     let alloc = meta.blocks().saturating_mul(512);
                     out.file_count = out.file_count.saturating_add(1);
+                    let cat_idx =
+                        classify_file_category_bytes(entry.file_name().as_bytes()).index();
+                    out.category_buckets[cat_idx].file_count =
+                        out.category_buckets[cat_idx].file_count.saturating_add(1);
                     if meta.nlink() > 1 && meta.ino() != 0 {
                         if !hardlinks.insert(meta.ino()) {
                             out.hardlink_dedup_count += 1;
                             continue;
                         }
+                        out.owned_hardlinks.push(meta.ino());
                     }
                     out.allocated_bytes = out.allocated_bytes.saturating_add(alloc);
+                    out.category_buckets[cat_idx].allocated_bytes = out.category_buckets[cat_idx]
+                        .allocated_bytes
+                        .saturating_add(alloc);
                 }
             }
         }
@@ -1543,6 +1619,7 @@ pub fn build_live_view_payload(
             match cand {
                 LiveCand::Dir(idx, _) => {
                     let c = &preview.children[idx];
+                    let purpose = classify_path_purpose(Path::new(&c.path));
                     tree_children.push(TreemapNodeView {
                         key: format!("dir:{}", c.node_id),
                         node_id: Some(c.node_id),
@@ -1556,6 +1633,8 @@ pub fn build_live_view_payload(
                         mtime_secs: 0,
                         complete: false,
                         aggregated: c.aggregated,
+                        purpose,
+                        summary_kind: None,
                         children: Vec::new(),
                     });
                 }
@@ -1566,6 +1645,7 @@ pub fn build_live_view_payload(
                     } else {
                         format!("{}/{}", base_root, f.name)
                     };
+                    let purpose = classify_path_purpose(Path::new(&fpath));
                     tree_children.push(TreemapNodeView {
                         key: format!("file:0:{}", f.name),
                         node_id: None,
@@ -1579,6 +1659,8 @@ pub fn build_live_view_payload(
                         mtime_secs: f.mtime_secs,
                         complete: true,
                         aggregated: false,
+                        purpose,
+                        summary_kind: None,
                         children: Vec::new(),
                     });
                 }
@@ -1600,11 +1682,12 @@ pub fn build_live_view_payload(
     }
 
     if other_bytes > 0 && (other_bytes >= min_bytes || tree_children.is_empty()) {
-        let label = if other_dirs > 0 {
-            "其余项目 · 汇总".to_string()
+        let (label, summary_kind) = if other_dirs > 0 {
+            ("其余项目 · 汇总".to_string(), SummaryKind::OtherItems)
         } else {
-            "零散文件 · 汇总".to_string()
+            ("零散文件 · 汇总".to_string(), SummaryKind::LooseFiles)
         };
+        let root_purpose = classify_path_purpose(Path::new(&preview.root_path));
         tree_children.push(TreemapNodeView {
             key: "summary:0".to_string(),
             node_id: None,
@@ -1618,6 +1701,8 @@ pub fn build_live_view_payload(
             mtime_secs: 0,
             complete: false,
             aggregated: false,
+            purpose: root_purpose,
+            summary_kind: Some(summary_kind),
             children: Vec::new(),
         });
     }
@@ -1629,6 +1714,7 @@ pub fn build_live_view_payload(
         if c.allocated_bytes == 0 {
             continue;
         }
+        let purpose = classify_path_purpose(Path::new(&c.path));
         direct_rows.push(DiskRowItem {
             key: format!("dir:{}", c.node_id),
             node_id: Some(c.node_id),
@@ -1642,6 +1728,8 @@ pub fn build_live_view_payload(
             mtime_secs: 0,
             complete: false,
             aggregated: c.aggregated,
+            purpose,
+            summary_kind: None,
         });
     }
     let mut largest_files: Vec<DiskRowItem> = Vec::with_capacity(preview.root_top_files.len());
@@ -1654,6 +1742,7 @@ pub fn build_live_view_payload(
         } else {
             format!("{}/{}", base_root, f.name)
         };
+        let purpose = classify_path_purpose(Path::new(&fpath));
         let row = DiskRowItem {
             key: format!("file:0:{}", f.name),
             node_id: None,
@@ -1667,15 +1756,20 @@ pub fn build_live_view_payload(
             mtime_secs: f.mtime_secs,
             complete: true,
             aggregated: false,
+            purpose,
+            summary_kind: None,
         };
         direct_rows.push(row.clone());
         largest_files.push(row);
     }
     direct_rows.sort_unstable_by_key(|a| std::cmp::Reverse(a.allocated_bytes));
+    let total_direct_rows = direct_rows.len();
     direct_rows.truncate(200);
     largest_files.sort_unstable_by_key(|a| std::cmp::Reverse(a.allocated_bytes));
+    let total_largest_files = largest_files.len();
 
     let current_dir_count = preview.total_dirs.saturating_sub(1);
+    let root_purpose = classify_path_purpose(Path::new(&preview.root_path));
     let tree = TreemapNodeView {
         key: "dir:0".to_string(),
         node_id: Some(0),
@@ -1689,6 +1783,8 @@ pub fn build_live_view_payload(
         mtime_secs: 0,
         complete: false,
         aggregated: false,
+        purpose: root_purpose,
+        summary_kind: None,
         children: tree_children,
     };
 
@@ -1724,9 +1820,14 @@ pub fn build_live_view_payload(
         summarize_small,
         excluded_paths: Vec::new(),
         ledger,
+        dataless_file_count: 0,
+        file_categories: Vec::new(),
+        total_direct_rows,
+        total_largest_files,
     }
 }
 
+#[repr(align(64))]
 struct TopBranchSlot {
     node_id: u32,
     name: String,
@@ -1737,6 +1838,7 @@ struct TopBranchSlot {
     dirs: AtomicU64,
 }
 
+#[repr(align(64))]
 struct FastAggBucket {
     node_id: u32,
     top_slot_idx: Option<usize>,
@@ -1755,7 +1857,82 @@ enum Job {
     FastDir {
         bucket: Arc<FastAggBucket>,
         path: PathBuf,
+        depth: u8,
     },
+}
+
+struct WorkParker {
+    mu: Mutex<()>,
+    cv: Condvar,
+    epoch: AtomicU64,
+    sleepers: AtomicUsize,
+}
+
+impl WorkParker {
+    fn new() -> Self {
+        Self {
+            mu: Mutex::new(()),
+            cv: Condvar::new(),
+            epoch: AtomicU64::new(0),
+            sleepers: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn notify_work(&self, pushed: usize) {
+        if pushed == 0 {
+            return;
+        }
+        if self.sleepers.load(Ordering::SeqCst) > 0 {
+            let _guard = self.mu.lock().unwrap();
+            self.epoch.fetch_add(1, Ordering::Release);
+            if pushed > 1 {
+                self.cv.notify_all();
+            } else {
+                self.cv.notify_one();
+            }
+        }
+    }
+
+    #[inline]
+    fn notify_all(&self) {
+        let _guard = self.mu.lock().unwrap();
+        self.epoch.fetch_add(1, Ordering::Release);
+        self.cv.notify_all();
+    }
+}
+
+#[inline]
+fn try_pop_or_steal(
+    local: &Worker<Job>,
+    injector: &Injector<Job>,
+    stealers: &[crossbeam_deque::Stealer<Job>],
+) -> Option<Job> {
+    local.pop().or_else(|| {
+        loop {
+            match injector.steal_batch_and_pop(local) {
+                Steal::Success(j) => return Some(j),
+                Steal::Retry => continue,
+                Steal::Empty => break,
+            }
+        }
+        for s in stealers.iter() {
+            loop {
+                match s.steal_batch_and_pop(local) {
+                    Steal::Success(j) => return Some(j),
+                    Steal::Retry => continue,
+                    Steal::Empty => break,
+                }
+            }
+        }
+        None
+    })
+}
+
+struct WorkerMerge {
+    categories: [CategoryBucket; FileCategory::COUNT],
+    dataless_file_count: u64,
+    hardlink_owners: Vec<(u64, u32)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1928,8 +2105,14 @@ where
     let pending = Arc::new(AtomicUsize::new(1));
 
     let num_workers = options.threads.max(1);
-    let mut workers: Vec<Worker<Job>> = (0..num_workers).map(|_| Worker::new_fifo()).collect();
+    let mut workers: Vec<Worker<Job>> = (0..num_workers).map(|_| Worker::new_lifo()).collect();
     let stealers: Arc<Vec<_>> = Arc::new(workers.iter().map(|w| w.stealer()).collect());
+    let parker = Arc::new(WorkParker::new());
+    let worker_merge = Arc::new(Mutex::new(WorkerMerge {
+        categories: [CategoryBucket::default(); FileCategory::COUNT],
+        dataless_file_count: 0,
+        hardlink_owners: Vec::new(),
+    }));
     let last_emit = Arc::new(Mutex::new(Instant::now()));
     let last_live_emit = Arc::new(Mutex::new(Instant::now()));
     let progress_ref = &progress_cb;
@@ -1942,6 +2125,8 @@ where
             let local = workers.pop().unwrap();
             let injector = Arc::clone(&injector);
             let stealers = Arc::clone(&stealers);
+            let parker = Arc::clone(&parker);
+            let worker_merge = Arc::clone(&worker_merge);
             let pending = Arc::clone(&pending);
             let nodes = Arc::clone(&nodes);
             let fast_buckets = Arc::clone(&fast_buckets);
@@ -1967,48 +2152,83 @@ where
 
             scope.spawn(move || {
                 let mut bulk_buf = vec![0u8; 256 * 1024];
+                let mut local_categories = [CategoryBucket::default(); FileCategory::COUNT];
+                let mut local_dataless: u64 = 0;
+                let mut local_hardlink_owners: Vec<(u64, u32)> = Vec::new();
+
+                let is_cancelled = || {
+                    cancel
+                        .as_ref()
+                        .map(|c| c.load(Ordering::Relaxed))
+                        .unwrap_or(false)
+                };
+
                 loop {
-                    if let Some(ref c) = cancel {
-                        if c.load(Ordering::Relaxed) {
-                            break;
-                        }
+                    if is_cancelled() {
+                        parker.notify_all();
+                        break;
                     }
 
-                    let job = local.pop().or_else(|| {
-                        loop {
-                            match injector.steal_batch_and_pop(&local) {
-                                Steal::Success(j) => return Some(j),
-                                Steal::Retry => continue,
-                                Steal::Empty => break,
+                    let mut job = try_pop_or_steal(&local, &injector, &stealers);
+                    if job.is_none() {
+                        for _ in 0..32 {
+                            if pending.load(Ordering::Acquire) == 0 || is_cancelled() {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                            if let Some(j) = try_pop_or_steal(&local, &injector, &stealers) {
+                                job = Some(j);
+                                break;
                             }
                         }
-                        for s in stealers.iter() {
-                            loop {
-                                match s.steal_batch_and_pop(&local) {
-                                    Steal::Success(j) => return Some(j),
-                                    Steal::Retry => continue,
-                                    Steal::Empty => break,
-                                }
-                            }
-                        }
-                        None
-                    });
+                    }
 
                     let Some(job) = job else {
                         if pending.load(Ordering::Acquire) == 0 {
                             break;
                         }
-                        if let Some(ref c) = cancel {
-                            if c.load(Ordering::Relaxed) {
-                                break;
-                            }
+                        if is_cancelled() {
+                            parker.notify_all();
+                            break;
                         }
-                        std::thread::yield_now();
+                        let ep = parker.epoch.load(Ordering::SeqCst);
+                        parker.sleepers.fetch_add(1, Ordering::SeqCst);
+                        if try_pop_or_steal(&local, &injector, &stealers)
+                            .map(|j| {
+                                local.push(j);
+                            })
+                            .is_some()
+                        {
+                            parker.sleepers.fetch_sub(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if pending.load(Ordering::SeqCst) == 0 || is_cancelled() {
+                            parker.sleepers.fetch_sub(1, Ordering::Relaxed);
+                            if is_cancelled() {
+                                parker.notify_all();
+                            }
+                            break;
+                        }
+                        let guard = parker.mu.lock().unwrap();
+                        if parker.epoch.load(Ordering::Acquire) == ep
+                            && pending.load(Ordering::Acquire) > 0
+                            && !is_cancelled()
+                        {
+                            let _ = parker
+                                .cv
+                                .wait_timeout(guard, Duration::from_millis(50))
+                                .unwrap();
+                        }
+                        parker.sleepers.fetch_sub(1, Ordering::Relaxed);
                         continue;
                     };
 
                     match job {
-                        Job::FastDir { bucket, path } => {
+                        Job::FastDir {
+                            bucket,
+                            path,
+                            depth,
+                        } if depth < 2 => {
                             let res = fast_scan_single_dir(
                                 &path,
                                 root_dev,
@@ -2016,6 +2236,12 @@ where
                                 &hardlinks,
                                 Some(&visited_dirs),
                             );
+
+                            merge_category_buckets(&mut local_categories, &res.category_buckets);
+                            local_dataless = local_dataless.saturating_add(res.dataless_file_count);
+                            for ino in res.owned_hardlinks {
+                                local_hardlink_owners.push((ino, bucket.node_id));
+                            }
 
                             if res.allocated_bytes > 0 {
                                 bucket
@@ -2080,32 +2306,38 @@ where
                                 }
                             }
 
-                            if let Some(ref c) = cancel {
-                                if c.load(Ordering::Relaxed) {
-                                    if !res.subdirs.is_empty() {
-                                        bucket.complete.store(false, Ordering::Relaxed);
-                                    }
-                                    pending.fetch_sub(1, Ordering::AcqRel);
-                                    break;
+                            if is_cancelled() {
+                                if !res.subdirs.is_empty() {
+                                    bucket.complete.store(false, Ordering::Relaxed);
                                 }
+                                pending.fetch_sub(1, Ordering::AcqRel);
+                                parker.notify_all();
+                                break;
                             }
 
                             if !res.subdirs.is_empty() {
                                 pending.fetch_add(res.subdirs.len(), Ordering::Release);
+                                let mut pushed_global = 0usize;
+                                let next_depth = depth.saturating_add(1);
                                 for (idx, sub_path) in res.subdirs.into_iter().enumerate() {
                                     let nj = Job::FastDir {
                                         bucket: Arc::clone(&bucket),
                                         path: sub_path,
+                                        depth: next_depth,
                                     };
                                     if idx % 2 == 1 {
                                         injector.push(nj);
+                                        pushed_global += 1;
                                     } else {
                                         local.push(nj);
                                     }
                                 }
+                                parker.notify_work(pushed_global);
                             }
 
-                            pending.fetch_sub(1, Ordering::AcqRel);
+                            if pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                parker.notify_all();
+                            }
 
                             if dirs_now & 63 == 0 {
                                 if let Ok(mut last) = last_emit.try_lock() {
@@ -2139,6 +2371,123 @@ where
                                 );
                             }
                         }
+                        Job::FastDir { bucket, path, .. } => {
+                            let sum = fast_sum_subtree(
+                                &path,
+                                root_dev,
+                                &mut bulk_buf,
+                                &hardlinks,
+                                Some(&visited_dirs),
+                                cancel.as_deref(),
+                            );
+
+                            merge_category_buckets(&mut local_categories, &sum.category_buckets);
+                            local_dataless = local_dataless.saturating_add(sum.dataless_file_count);
+                            for ino in sum.owned_hardlinks {
+                                local_hardlink_owners.push((ino, bucket.node_id));
+                            }
+
+                            if sum.allocated_bytes > 0 {
+                                bucket
+                                    .allocated_bytes
+                                    .fetch_add(sum.allocated_bytes, Ordering::Relaxed);
+                            }
+                            if sum.file_count > 0 {
+                                bucket
+                                    .file_count
+                                    .fetch_add(sum.file_count, Ordering::Relaxed);
+                            }
+                            if sum.dir_count > 0 {
+                                bucket.dir_count.fetch_add(sum.dir_count, Ordering::Relaxed);
+                            }
+                            if !sum.complete {
+                                bucket.complete.store(false, Ordering::Relaxed);
+                            }
+
+                            if let Some(slot_idx) = bucket.top_slot_idx {
+                                if let Some(slots) = top_slots.get() {
+                                    if let Some(slot) = slots.get(slot_idx) {
+                                        if sum.allocated_bytes > 0 {
+                                            slot.bytes
+                                                .fetch_add(sum.allocated_bytes, Ordering::Relaxed);
+                                        }
+                                        if sum.file_count > 0 {
+                                            slot.files.fetch_add(sum.file_count, Ordering::Relaxed);
+                                        }
+                                        if sum.dir_count > 0 {
+                                            slot.dirs.fetch_add(sum.dir_count, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+
+                            let dirs_added = 1u64.saturating_add(sum.dir_count);
+                            let dirs_now =
+                                scanned_dirs.fetch_add(dirs_added, Ordering::Relaxed) + dirs_added;
+                            let files_now = scanned_files
+                                .fetch_add(sum.file_count, Ordering::Relaxed)
+                                + sum.file_count;
+                            let bytes_now = scanned_bytes
+                                .fetch_add(sum.allocated_bytes, Ordering::Relaxed)
+                                + sum.allocated_bytes;
+                            if sum.skipped_other_volumes > 0 {
+                                skipped_other_volumes
+                                    .fetch_add(sum.skipped_other_volumes, Ordering::Relaxed);
+                            }
+                            if sum.skipped_symlinks > 0 {
+                                skipped_symlinks.fetch_add(sum.skipped_symlinks, Ordering::Relaxed);
+                            }
+                            if sum.hardlink_dedup_count > 0 {
+                                hardlink_dedup
+                                    .fetch_add(sum.hardlink_dedup_count, Ordering::Relaxed);
+                            }
+                            if !sum.errors.is_empty() {
+                                let added = sum.errors.len() as u64;
+                                error_count.fetch_add(added, Ordering::Relaxed);
+                                let mut err_guard = errors.lock().unwrap();
+                                if err_guard.len() < 10_000 {
+                                    let remain = 10_000 - err_guard.len();
+                                    err_guard.extend(sum.errors.into_iter().take(remain));
+                                }
+                            }
+
+                            if pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                parker.notify_all();
+                            }
+
+                            if is_cancelled() {
+                                parker.notify_all();
+                                break;
+                            }
+
+                            if let Ok(mut last) = last_emit.try_lock() {
+                                if last.elapsed().as_millis() >= 120 {
+                                    *last = Instant::now();
+                                    progress_ref(ScanProgress {
+                                        mode: ScanMode::Full,
+                                        scanned_dirs: dirs_now,
+                                        scanned_files: files_now,
+                                        scanned_bytes: bytes_now,
+                                        errors: error_count.load(Ordering::Relaxed),
+                                        current_path: path.display().to_string(),
+                                    });
+                                }
+                            }
+                            maybe_emit_live(
+                                dirs_now,
+                                files_now,
+                                bytes_now,
+                                &error_count,
+                                started,
+                                root_path_ref,
+                                root_name_ref,
+                                &root_self_bytes,
+                                &root_top_files,
+                                &top_slots,
+                                &last_live_emit,
+                                live_ref,
+                            );
+                        }
                         Job::Normal {
                             node_id,
                             path,
@@ -2151,6 +2500,13 @@ where
                                 &hardlinks,
                                 Some(&visited_dirs),
                             );
+
+                            merge_category_buckets(&mut local_categories, &direct.category_buckets);
+                            local_dataless =
+                                local_dataless.saturating_add(direct.dataless_file_count);
+                            for ino in direct.owned_hardlinks {
+                                local_hardlink_owners.push((ino, node_id));
+                            }
 
                             let dirs_now = scanned_dirs.fetch_add(1, Ordering::Relaxed) + 1;
                             let files_now = scanned_files
@@ -2293,6 +2649,7 @@ where
                                         new_jobs.push(Job::FastDir {
                                             bucket,
                                             path: sub.path,
+                                            depth: 0,
                                         });
                                     } else {
                                         new_jobs.push(Job::Normal {
@@ -2327,26 +2684,30 @@ where
                                 fast_buckets.lock().unwrap().extend(new_buckets);
                             }
 
-                            if let Some(ref c) = cancel {
-                                if c.load(Ordering::Relaxed) {
-                                    pending.fetch_sub(1, Ordering::AcqRel);
-                                    break;
-                                }
+                            if is_cancelled() {
+                                pending.fetch_sub(1, Ordering::AcqRel);
+                                parker.notify_all();
+                                break;
                             }
 
                             if !new_jobs.is_empty() {
                                 pending.fetch_add(new_jobs.len(), Ordering::Release);
+                                let mut pushed_global = 0usize;
                                 for (idx, nj) in new_jobs.into_iter().enumerate() {
-                                    // Push first few globally when queue is young so idle workers pick up fast.
+                                    // Push alternating jobs globally so idle workers pick up fast.
                                     if idx % 2 == 1 {
                                         injector.push(nj);
+                                        pushed_global += 1;
                                     } else {
                                         local.push(nj);
                                     }
                                 }
+                                parker.notify_work(pushed_global);
                             }
 
-                            pending.fetch_sub(1, Ordering::AcqRel);
+                            if pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                parker.notify_all();
+                            }
 
                             // Emit throttled progress roughly every 120ms.
                             if dirs_now & 63 == 0 {
@@ -2383,6 +2744,13 @@ where
                         }
                     }
                 }
+
+                // Merge thread-local accumulators once when worker exits.
+                let mut merged = worker_merge.lock().unwrap();
+                merge_category_buckets(&mut merged.categories, &local_categories);
+                merged.dataless_file_count =
+                    merged.dataless_file_count.saturating_add(local_dataless);
+                merged.hardlink_owners.extend(local_hardlink_owners);
             });
         }
     });
@@ -2392,6 +2760,12 @@ where
         .as_ref()
         .map(|c| c.load(Ordering::Relaxed))
         .unwrap_or(false);
+
+    let merged = Arc::try_unwrap(worker_merge)
+        .map_err(|_| "internal lock error".to_string())?
+        .into_inner()
+        .unwrap();
+    let file_categories = category_buckets_to_stats(&merged.categories);
 
     let mut nodes = Arc::try_unwrap(nodes)
         .map_err(|_| "internal lock error".to_string())?
@@ -2450,6 +2824,9 @@ where
         skipped_other_volumes: skipped_other_volumes.load(Ordering::Relaxed),
         skipped_symlinks: skipped_symlinks.load(Ordering::Relaxed),
         hardlink_dedup_count: hardlink_dedup.load(Ordering::Relaxed),
+        dataless_file_count: merged.dataless_file_count,
+        file_categories,
+        hardlink_owners: merged.hardlink_owners,
         cancelled: was_cancelled,
     };
     snapshot.recompute_all_totals();

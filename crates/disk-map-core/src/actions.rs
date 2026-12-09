@@ -11,6 +11,8 @@ const PREFLIGHT_MAX_ENTRIES: usize = 150_000;
 const PREFLIGHT_MAX_IDENTITIES: usize = 100_000;
 const PREFLIGHT_LSOF_TIMEOUT: Duration = Duration::from_secs(6);
 const PREFLIGHT_MAX_ACTIVE_HANDLES: usize = 8;
+const TRASH_MEASURE_TIMEOUT: Duration = Duration::from_millis(200);
+const TRASH_MEASURE_MAX_ENTRIES: usize = 5_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveHandle {
@@ -177,6 +179,164 @@ pub fn reveal_in_finder(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Open a directory (or the parent directory of a file) in macOS Terminal.
+pub fn open_in_terminal(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("路径不存在: {}", path.display()));
+    }
+    let target_dir = if path.is_dir() {
+        path
+    } else {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(path)
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("open")
+            .args(["-a", "Terminal"])
+            .arg(target_dir)
+            .status()
+            .map_err(|e| format!("无法打开终端: {}", e))?;
+        if !status.success() {
+            return Err("终端返回错误状态".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = target_dir;
+        Err("仅 macOS 支持在终端中打开".to_string())
+    }
+}
+
+/// Launch macOS Quick Look (`qlmanage -p`) detached for an existing file or directory.
+pub fn quick_look(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("路径不存在: {}", path.display()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("qlmanage")
+            .arg("-p")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("无法启动快速查看: {}", e))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("仅 macOS 支持快速查看".to_string())
+    }
+}
+
+/// Open `$HOME/.Trash` in macOS Finder.
+pub fn open_trash_in_finder() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").map_err(|_| "无法获取用户主目录".to_string())?;
+        let trash_dir = PathBuf::from(home).join(".Trash");
+        if !trash_dir.exists() {
+            return Err(format!("废纸篓目录不存在: {}", trash_dir.display()));
+        }
+        let status = Command::new("open")
+            .arg(&trash_dir)
+            .status()
+            .map_err(|e| format!("无法打开废纸篓: {}", e))?;
+        if !status.success() {
+            return Err("打开废纸篓返回错误状态".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("仅 macOS 支持打开废纸篓".to_string())
+    }
+}
+
+/// Fast bounded estimate of allocated bytes currently in `$HOME/.Trash`.
+/// Returns `0` if inaccessible/empty, capped to 200ms and 5000 entries so it never stalls UI.
+pub fn measure_trash_bytes() -> u64 {
+    let Ok(home) = std::env::var("HOME") else {
+        return 0;
+    };
+    let trash_dir = PathBuf::from(home).join(".Trash");
+    measure_dir_bytes_bounded(&trash_dir, TRASH_MEASURE_TIMEOUT, TRASH_MEASURE_MAX_ENTRIES)
+}
+
+fn measure_dir_bytes_bounded(root: &Path, timeout: Duration, max_entries: usize) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        macos_bulk::measure_dir_bytes_bounded(root, timeout, max_entries)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+            return 0;
+        };
+        if !root_meta.is_dir() {
+            return 0;
+        }
+        let root_dev = root_meta.dev();
+        let started = Instant::now();
+        let mut entries_seen = 0usize;
+        let mut total_bytes = 0u64;
+        let mut seen_hardlinks: FxHashSet<(u64, u64)> = FxHashSet::default();
+        let mut stack = vec![root.to_path_buf()];
+
+        'walk: while let Some(dir) = stack.pop() {
+            if entries_seen >= max_entries || started.elapsed() >= timeout {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry_res in rd {
+                entries_seen += 1;
+                if entries_seen >= max_entries
+                    || (entries_seen & 63 == 0 && started.elapsed() >= timeout)
+                {
+                    break 'walk;
+                }
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let child = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&child) else {
+                    continue;
+                };
+                if meta.dev() != root_dev {
+                    continue;
+                }
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    stack.push(child);
+                } else {
+                    let is_dup =
+                        meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino()));
+                    if !is_dup {
+                        total_bytes = total_bytes.saturating_add(meta.blocks().saturating_mul(512));
+                    }
+                }
+            }
+        }
+        total_bytes
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, timeout, max_entries);
+        0
+    }
+}
+
 /// Move a file or directory to the macOS Trash (recoverable, never permanent rm -rf).
 pub fn move_to_trash(path: &Path) -> Result<(), String> {
     let canonical = validate_trash_target(path)?;
@@ -264,31 +424,40 @@ fn parse_lsof_handles(output: &[u8], identities: &FxHashSet<(u64, u64)>) -> Vec<
 }
 
 #[cfg(unix)]
-fn probe_lsof_handles(identities: &FxHashSet<(u64, u64)>) -> (Vec<ActiveHandle>, bool) {
-    if identities.is_empty() {
-        return (Vec::new(), true);
+fn run_lsof_raw(target_file: Option<&Path>) -> Option<Vec<u8>> {
+    let mut cmd = Command::new("lsof");
+    cmd.args(["-nP", "-F0pcftDin"]);
+    if let Some(path) = target_file {
+        cmd.arg("--").arg(path);
+        cmd.stderr(Stdio::piped());
+    } else {
+        cmd.stderr(Stdio::null());
     }
+    cmd.stdout(Stdio::piped());
 
-    let Ok(mut child) = Command::new("lsof")
-        .args(["-nP", "-F0pcftDin"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return (Vec::new(), false);
+    let Ok(mut child) = cmd.spawn() else {
+        return None;
     };
 
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return (Vec::new(), false);
+        return None;
     };
+    let stderr = child.stderr.take();
 
-    // Drain stdout concurrently on a background thread so a full OS pipe buffer never blocks lsof.
-    let reader = std::thread::spawn(move || {
+    // Drain stdout (and optional stderr) concurrently so a full OS pipe buffer never blocks lsof.
+    let stdout_reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
         buf
+    });
+    let stderr_reader = stderr.map(|mut se| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = se.read_to_end(&mut buf);
+            buf
+        })
     });
 
     let deadline = Instant::now() + PREFLIGHT_LSOF_TIMEOUT;
@@ -301,7 +470,7 @@ fn probe_lsof_handles(identities: &FxHashSet<(u64, u64)>) -> (Vec<ActiveHandle>,
                     let _ = child.wait();
                     break None;
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
                 let _ = child.kill();
@@ -312,23 +481,670 @@ fn probe_lsof_handles(identities: &FxHashSet<(u64, u64)>) -> (Vec<ActiveHandle>,
     };
 
     let Some(status) = status else {
-        // Timed out or wait error; drop reader handle without blocking on it.
-        drop(reader);
-        return (Vec::new(), false);
+        drop(stdout_reader);
+        drop(stderr_reader);
+        return None;
     };
 
-    let buf = reader.join().unwrap_or_default();
-    let ok = status.success() || (status.code() == Some(1) && !buf.is_empty());
+    let buf = stdout_reader.join().unwrap_or_default();
+    let err_buf = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let ok = if target_file.is_some() {
+        // For targeted `lsof -- <file>`, exit code 1 with empty stdout & stderr means
+        // lsof succeeded and no process currently holds the file open.
+        status.success() || (status.code() == Some(1) && (!buf.is_empty() || err_buf.is_empty()))
+    } else {
+        status.success() || (status.code() == Some(1) && !buf.is_empty())
+    };
     if !ok {
-        return (Vec::new(), false);
+        return None;
     }
 
-    (parse_lsof_handles(&buf, identities), true)
+    Some(buf)
 }
 
-#[cfg(not(unix))]
-fn probe_lsof_handles(_identities: &FxHashSet<(u64, u64)>) -> (Vec<ActiveHandle>, bool) {
-    (Vec::new(), false)
+#[cfg(unix)]
+struct WalkStats {
+    file_count: u64,
+    allocated_bytes: u64,
+    logical_bytes: u64,
+    hardlinked_files: u64,
+    sparse_files: u64,
+    partial_inspection: bool,
+    identities: FxHashSet<(u64, u64)>,
+}
+
+#[cfg(target_os = "macos")]
+mod macos_bulk {
+    use super::*;
+    use std::ffi::{CString, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    const ATTR_BIT_MAP_COUNT: u16 = 5;
+    const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+    const ATTR_CMN_NAME: u32 = 0x0000_0001;
+    const ATTR_CMN_DEVID: u32 = 0x0000_0002;
+    const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+    const ATTR_CMN_FILEID: u32 = 0x0200_0000;
+    const ATTR_CMN_ERROR: u32 = 0x2000_0000;
+
+    const ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001;
+    const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
+    const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
+
+    const FSOPT_NOFOLLOW: u64 = 0x1;
+    const VDIR: u32 = 2;
+    const VLNK: u32 = 5;
+    const BULK_BUF_SIZE: usize = 64 * 1024;
+
+    #[repr(C)]
+    struct AttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AttributeSet {
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AttrReference {
+        data_offset: i32,
+        length: u32,
+    }
+
+    extern "C" {
+        fn getattrlistbulk(
+            dirfd: libc::c_int,
+            attr_list: *mut AttrList,
+            attr_buf: *mut libc::c_void,
+            buf_size: libc::size_t,
+            options: u64,
+        ) -> libc::c_int;
+    }
+
+    struct OwnedFd(libc::c_int);
+
+    impl Drop for OwnedFd {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn strip_nul(slice: &[u8]) -> &[u8] {
+        match slice.iter().position(|&b| b == 0) {
+            Some(pos) => &slice[..pos],
+            None => slice,
+        }
+    }
+
+    #[inline]
+    fn read_unaligned_checked<T: Copy>(buf: &[u8], cursor: &mut usize, end: usize) -> Option<T> {
+        let size = std::mem::size_of::<T>();
+        let next = cursor.checked_add(size)?;
+        if next > end || next > buf.len() {
+            return None;
+        }
+        // SAFETY: `[*cursor .. *cursor + size]` is verified within `buf` and `end`.
+        let val = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(*cursor) as *const T) };
+        *cursor = next;
+        Some(val)
+    }
+
+    pub(super) fn walk_preflight_dir(
+        canonical: &Path,
+        root_dev: u64,
+        root_identity: (u64, u64),
+    ) -> WalkStats {
+        let mut stats = WalkStats {
+            file_count: 0,
+            allocated_bytes: 0,
+            logical_bytes: 0,
+            hardlinked_files: 0,
+            sparse_files: 0,
+            partial_inspection: false,
+            identities: FxHashSet::default(),
+        };
+        stats.identities.insert(root_identity);
+
+        let started = Instant::now();
+        let mut entries_seen: usize = 0;
+        let mut seen_hardlinks: FxHashSet<(u64, u64)> = FxHashSet::default();
+        let mut stack: Vec<PathBuf> = vec![canonical.to_path_buf()];
+        let mut buf: Vec<u8> = vec![0u8; BULK_BUF_SIZE];
+
+        let mut attr_list = AttrList {
+            bitmapcount: ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: ATTR_CMN_RETURNED_ATTRS
+                | ATTR_CMN_NAME
+                | ATTR_CMN_DEVID
+                | ATTR_CMN_OBJTYPE
+                | ATTR_CMN_FILEID
+                | ATTR_CMN_ERROR,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH,
+            forkattr: 0,
+        };
+
+        'walk: while let Some(dir) = stack.pop() {
+            if entries_seen >= PREFLIGHT_MAX_ENTRIES || started.elapsed() >= PREFLIGHT_WALK_TIMEOUT
+            {
+                stats.partial_inspection = true;
+                break;
+            }
+
+            let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+                stats.partial_inspection = true;
+                continue;
+            };
+            let raw_fd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if raw_fd < 0 {
+                stats.partial_inspection = true;
+                continue;
+            }
+            let fd = OwnedFd(raw_fd);
+
+            loop {
+                let ret = unsafe {
+                    getattrlistbulk(
+                        fd.0,
+                        &mut attr_list,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                        FSOPT_NOFOLLOW,
+                    )
+                };
+                if ret < 0 {
+                    stats.partial_inspection = true;
+                    break;
+                }
+                if ret == 0 {
+                    break;
+                }
+
+                let count = ret as usize;
+                let mut offset = 0usize;
+                for _ in 0..count {
+                    entries_seen += 1;
+                    if entries_seen >= PREFLIGHT_MAX_ENTRIES
+                        || (entries_seen & 255 == 0 && started.elapsed() >= PREFLIGHT_WALK_TIMEOUT)
+                    {
+                        stats.partial_inspection = true;
+                        break 'walk;
+                    }
+
+                    let entry_start = offset;
+                    let mut len_cursor = entry_start;
+                    let Some(entry_len_u32) =
+                        read_unaligned_checked::<u32>(&buf, &mut len_cursor, buf.len())
+                    else {
+                        break;
+                    };
+                    let entry_len = entry_len_u32 as usize;
+                    let Some(entry_end) = entry_start.checked_add(entry_len) else {
+                        break;
+                    };
+                    if entry_len < 4 || entry_end > buf.len() {
+                        break;
+                    }
+                    offset = entry_end;
+
+                    let mut cursor = len_cursor;
+                    let Some(returned) =
+                        read_unaligned_checked::<AttributeSet>(&buf, &mut cursor, entry_end)
+                    else {
+                        continue;
+                    };
+
+                    let mut name_slice: Option<&[u8]> = None;
+                    let mut dev_id: u64 = root_dev;
+                    let mut obj_type: u32 = 0;
+                    let mut file_id: u64 = 0;
+                    let mut entry_err: u32 = 0;
+
+                    if returned.commonattr & ATTR_CMN_NAME != 0 {
+                        let ref_pos = cursor;
+                        let Some(aref) =
+                            read_unaligned_checked::<AttrReference>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        if aref.data_offset >= 0 {
+                            if let Some(name_start) = ref_pos.checked_add(aref.data_offset as usize)
+                            {
+                                if let Some(name_end) = name_start.checked_add(aref.length as usize)
+                                {
+                                    if name_start >= entry_start && name_end <= entry_end {
+                                        name_slice = Some(strip_nul(&buf[name_start..name_end]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if returned.commonattr & ATTR_CMN_DEVID != 0 {
+                        let Some(d) = read_unaligned_checked::<i32>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        dev_id = d as u32 as u64;
+                    }
+                    if returned.commonattr & ATTR_CMN_OBJTYPE != 0 {
+                        let Some(ot) = read_unaligned_checked::<u32>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        obj_type = ot;
+                    }
+                    if returned.commonattr & ATTR_CMN_FILEID != 0 {
+                        let Some(fid) = read_unaligned_checked::<u64>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        file_id = fid;
+                    }
+                    if returned.commonattr & ATTR_CMN_ERROR != 0 {
+                        let Some(err) = read_unaligned_checked::<u32>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        entry_err = err;
+                    }
+
+                    let mut link_count: u32 = 1;
+                    let mut alloc_size: u64 = 0;
+                    let mut data_len: u64 = 0;
+
+                    if returned.fileattr & ATTR_FILE_LINKCOUNT != 0 {
+                        let Some(lc) = read_unaligned_checked::<u32>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        link_count = lc;
+                    }
+                    if returned.fileattr & ATTR_FILE_ALLOCSIZE != 0 {
+                        let Some(v) = read_unaligned_checked::<i64>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        alloc_size = v.max(0) as u64;
+                    }
+                    if returned.fileattr & ATTR_FILE_DATALENGTH != 0 {
+                        let Some(v) = read_unaligned_checked::<i64>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        data_len = v.max(0) as u64;
+                    }
+
+                    if entry_err != 0 {
+                        stats.partial_inspection = true;
+                        continue;
+                    }
+                    let Some(name_bytes) = name_slice else {
+                        continue;
+                    };
+                    if name_bytes == b"." || name_bytes == b".." {
+                        continue;
+                    }
+                    if dev_id != root_dev {
+                        continue;
+                    }
+                    if obj_type == VLNK {
+                        continue;
+                    }
+
+                    let id_key = (dev_id, file_id);
+                    if file_id != 0 && stats.identities.len() < PREFLIGHT_MAX_IDENTITIES {
+                        stats.identities.insert(id_key);
+                    }
+
+                    if obj_type == VDIR {
+                        stack.push(dir.join(OsStr::from_bytes(name_bytes)));
+                    } else {
+                        stats.file_count += 1;
+                        let is_hardlinked = link_count > 1;
+                        let is_dup_hardlink =
+                            is_hardlinked && file_id != 0 && !seen_hardlinks.insert(id_key);
+                        if is_hardlinked && !is_dup_hardlink {
+                            stats.hardlinked_files += 1;
+                        }
+                        if !is_dup_hardlink {
+                            stats.allocated_bytes =
+                                stats.allocated_bytes.saturating_add(alloc_size);
+                            stats.logical_bytes = stats.logical_bytes.saturating_add(data_len);
+                            if data_len > alloc_size && alloc_size > 0 {
+                                stats.sparse_files += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stats
+    }
+
+    pub(super) fn measure_dir_bytes_bounded(
+        root: &Path,
+        timeout: Duration,
+        max_entries: usize,
+    ) -> u64 {
+        let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+            return 0;
+        };
+        if !root_meta.is_dir() {
+            return 0;
+        }
+        let root_dev = root_meta.dev();
+        let started = Instant::now();
+        let mut entries_seen = 0usize;
+        let mut total_bytes = 0u64;
+        let mut seen_hardlinks: FxHashSet<(u64, u64)> = FxHashSet::default();
+        let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+        let mut buf: Vec<u8> = vec![0u8; BULK_BUF_SIZE];
+
+        let mut attr_list = AttrList {
+            bitmapcount: ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: ATTR_CMN_RETURNED_ATTRS
+                | ATTR_CMN_NAME
+                | ATTR_CMN_DEVID
+                | ATTR_CMN_OBJTYPE
+                | ATTR_CMN_FILEID
+                | ATTR_CMN_ERROR,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE,
+            forkattr: 0,
+        };
+
+        'walk: while let Some(dir) = stack.pop() {
+            if entries_seen >= max_entries || started.elapsed() >= timeout {
+                break;
+            }
+            let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+                continue;
+            };
+            let raw_fd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if raw_fd < 0 {
+                continue;
+            }
+            let fd = OwnedFd(raw_fd);
+
+            loop {
+                let ret = unsafe {
+                    getattrlistbulk(
+                        fd.0,
+                        &mut attr_list,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                        FSOPT_NOFOLLOW,
+                    )
+                };
+                if ret <= 0 {
+                    break;
+                }
+
+                let count = ret as usize;
+                let mut offset = 0usize;
+                for _ in 0..count {
+                    entries_seen += 1;
+                    if entries_seen >= max_entries
+                        || (entries_seen & 63 == 0 && started.elapsed() >= timeout)
+                    {
+                        break 'walk;
+                    }
+
+                    let entry_start = offset;
+                    let mut len_cursor = entry_start;
+                    let Some(entry_len_u32) =
+                        read_unaligned_checked::<u32>(&buf, &mut len_cursor, buf.len())
+                    else {
+                        break;
+                    };
+                    let entry_len = entry_len_u32 as usize;
+                    let Some(entry_end) = entry_start.checked_add(entry_len) else {
+                        break;
+                    };
+                    if entry_len < 4 || entry_end > buf.len() {
+                        break;
+                    }
+                    offset = entry_end;
+
+                    let mut cursor = len_cursor;
+                    let Some(returned) =
+                        read_unaligned_checked::<AttributeSet>(&buf, &mut cursor, entry_end)
+                    else {
+                        continue;
+                    };
+
+                    let mut name_slice: Option<&[u8]> = None;
+                    let mut dev_id: u64 = root_dev;
+                    let mut obj_type: u32 = 0;
+                    let mut file_id: u64 = 0;
+                    let mut entry_err: u32 = 0;
+
+                    if returned.commonattr & ATTR_CMN_NAME != 0 {
+                        let ref_pos = cursor;
+                        let Some(aref) =
+                            read_unaligned_checked::<AttrReference>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        if aref.data_offset >= 0 {
+                            if let Some(name_start) = ref_pos.checked_add(aref.data_offset as usize)
+                            {
+                                if let Some(name_end) = name_start.checked_add(aref.length as usize)
+                                {
+                                    if name_start >= entry_start && name_end <= entry_end {
+                                        name_slice = Some(strip_nul(&buf[name_start..name_end]));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if returned.commonattr & ATTR_CMN_DEVID != 0 {
+                        let Some(d) = read_unaligned_checked::<i32>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        dev_id = d as u32 as u64;
+                    }
+                    if returned.commonattr & ATTR_CMN_OBJTYPE != 0 {
+                        let Some(ot) = read_unaligned_checked::<u32>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        obj_type = ot;
+                    }
+                    if returned.commonattr & ATTR_CMN_FILEID != 0 {
+                        let Some(fid) = read_unaligned_checked::<u64>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        file_id = fid;
+                    }
+                    if returned.commonattr & ATTR_CMN_ERROR != 0 {
+                        let Some(err) = read_unaligned_checked::<u32>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        entry_err = err;
+                    }
+
+                    let mut link_count: u32 = 1;
+                    let mut alloc_size: u64 = 0;
+                    if returned.fileattr & ATTR_FILE_LINKCOUNT != 0 {
+                        let Some(lc) = read_unaligned_checked::<u32>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        link_count = lc;
+                    }
+                    if returned.fileattr & ATTR_FILE_ALLOCSIZE != 0 {
+                        let Some(v) = read_unaligned_checked::<i64>(&buf, &mut cursor, entry_end)
+                        else {
+                            continue;
+                        };
+                        alloc_size = v.max(0) as u64;
+                    }
+
+                    let Some(name_bytes) = name_slice else {
+                        continue;
+                    };
+                    if name_bytes == b"." || name_bytes == b".." || entry_err != 0 {
+                        continue;
+                    }
+                    if dev_id != root_dev || obj_type == VLNK {
+                        continue;
+                    }
+
+                    if obj_type == VDIR {
+                        stack.push(dir.join(OsStr::from_bytes(name_bytes)));
+                    } else {
+                        let is_dup = link_count > 1
+                            && file_id != 0
+                            && !seen_hardlinks.insert((dev_id, file_id));
+                        if !is_dup {
+                            total_bytes = total_bytes.saturating_add(alloc_size);
+                        }
+                    }
+                }
+            }
+        }
+
+        total_bytes
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn walk_preflight_dir_unix(
+    canonical: &Path,
+    root_dev: u64,
+    root_identity: (u64, u64),
+) -> WalkStats {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut stats = WalkStats {
+        file_count: 0,
+        allocated_bytes: 0,
+        logical_bytes: 0,
+        hardlinked_files: 0,
+        sparse_files: 0,
+        partial_inspection: false,
+        identities: FxHashSet::default(),
+    };
+    stats.identities.insert(root_identity);
+
+    let started = Instant::now();
+    let mut entries_seen: usize = 0;
+    let mut seen_hardlinks: FxHashSet<(u64, u64)> = FxHashSet::default();
+    let mut stack: Vec<PathBuf> = vec![canonical.to_path_buf()];
+
+    'walk: while let Some(dir) = stack.pop() {
+        if entries_seen >= PREFLIGHT_MAX_ENTRIES || started.elapsed() >= PREFLIGHT_WALK_TIMEOUT {
+            stats.partial_inspection = true;
+            break;
+        }
+
+        let read_dir = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => {
+                stats.partial_inspection = true;
+                continue;
+            }
+        };
+
+        for entry_res in read_dir {
+            entries_seen += 1;
+            if entries_seen >= PREFLIGHT_MAX_ENTRIES
+                || (entries_seen & 255 == 0 && started.elapsed() >= PREFLIGHT_WALK_TIMEOUT)
+            {
+                stats.partial_inspection = true;
+                break 'walk;
+            }
+
+            let Ok(entry) = entry_res else {
+                stats.partial_inspection = true;
+                continue;
+            };
+            let child_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
+                stats.partial_inspection = true;
+                continue;
+            };
+
+            if meta.dev() != root_dev {
+                continue;
+            }
+
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+
+            let id_key = (meta.dev(), meta.ino());
+            if stats.identities.len() < PREFLIGHT_MAX_IDENTITIES {
+                stats.identities.insert(id_key);
+            }
+
+            if ft.is_dir() {
+                stack.push(child_path);
+            } else {
+                stats.file_count += 1;
+                let blocks = meta.blocks();
+                let alloc = blocks.saturating_mul(512);
+                let logical = meta.len();
+
+                let is_hardlinked = meta.nlink() > 1;
+                let is_dup_hardlink = is_hardlinked && !seen_hardlinks.insert(id_key);
+                if is_hardlinked && !is_dup_hardlink {
+                    stats.hardlinked_files += 1;
+                }
+                if !is_dup_hardlink {
+                    stats.allocated_bytes = stats.allocated_bytes.saturating_add(alloc);
+                    stats.logical_bytes = stats.logical_bytes.saturating_add(logical);
+                    if logical > alloc && blocks > 0 {
+                        stats.sparse_files += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    stats
 }
 
 /// Inspect a file or directory before moving it to Trash:
@@ -346,140 +1162,103 @@ pub fn inspect_trash_target(path: &Path) -> Result<TrashPreflight, String> {
         .unwrap_or_else(|| canonical.display().to_string());
     let purpose = classify_path_purpose(&canonical);
 
-    let mut file_count: u64 = 0;
-    let mut allocated_bytes: u64 = 0;
-    let mut logical_bytes: u64 = 0;
-    let mut hardlinked_files: u64 = 0;
-    let mut sparse_files: u64 = 0;
-    let mut partial_inspection = false;
-    let mut identities: FxHashSet<(u64, u64)> = FxHashSet::default();
-
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
 
         let root_dev = root_meta.dev();
-        let mut seen_hardlinks: FxHashSet<(u64, u64)> = FxHashSet::default();
-        identities.insert((root_meta.dev(), root_meta.ino()));
+        let root_identity = (root_dev, root_meta.ino());
 
         if !is_dir {
-            file_count = 1;
             let blocks = root_meta.blocks();
-            let alloc = blocks.saturating_mul(512);
-            let logical = root_meta.len();
-            allocated_bytes = alloc;
-            logical_bytes = logical;
-            if root_meta.nlink() > 1 {
-                hardlinked_files = 1;
-            }
-            if logical > alloc && blocks > 0 {
-                sparse_files = 1;
-            }
-        } else {
-            let started = Instant::now();
-            let mut entries_seen: usize = 0;
-            let mut stack: Vec<PathBuf> = vec![canonical.clone()];
+            let allocated_bytes = blocks.saturating_mul(512);
+            let logical_bytes = root_meta.len();
+            let hardlinked_files = if root_meta.nlink() > 1 { 1 } else { 0 };
+            let sparse_files = if logical_bytes > allocated_bytes && blocks > 0 {
+                1
+            } else {
+                0
+            };
 
-            'walk: while let Some(dir) = stack.pop() {
-                if entries_seen >= PREFLIGHT_MAX_ENTRIES
-                    || started.elapsed() >= PREFLIGHT_WALK_TIMEOUT
-                {
-                    partial_inspection = true;
-                    break;
-                }
+            let mut identities: FxHashSet<(u64, u64)> = FxHashSet::default();
+            identities.insert(root_identity);
 
-                let read_dir = match std::fs::read_dir(&dir) {
-                    Ok(rd) => rd,
-                    Err(_) => {
-                        partial_inspection = true;
-                        continue;
-                    }
-                };
+            // Fast targeted `lsof -- <canonical>` for single files (matches by (dev, ino) including hardlinks).
+            let (active_handles, lsof_checked) = match run_lsof_raw(Some(&canonical)) {
+                Some(buf) => (parse_lsof_handles(&buf, &identities), true),
+                None => (Vec::new(), false),
+            };
 
-                for entry_res in read_dir {
-                    entries_seen += 1;
-                    if entries_seen >= PREFLIGHT_MAX_ENTRIES
-                        || (entries_seen & 255 == 0 && started.elapsed() >= PREFLIGHT_WALK_TIMEOUT)
-                    {
-                        partial_inspection = true;
-                        break 'walk;
-                    }
-
-                    let Ok(entry) = entry_res else {
-                        partial_inspection = true;
-                        continue;
-                    };
-                    let child_path = entry.path();
-                    let Ok(meta) = std::fs::symlink_metadata(&child_path) else {
-                        partial_inspection = true;
-                        continue;
-                    };
-
-                    if meta.dev() != root_dev {
-                        continue;
-                    }
-
-                    let ft = meta.file_type();
-                    if ft.is_symlink() {
-                        continue;
-                    }
-
-                    let id_key = (meta.dev(), meta.ino());
-                    if identities.len() < PREFLIGHT_MAX_IDENTITIES {
-                        identities.insert(id_key);
-                    }
-
-                    if ft.is_dir() {
-                        stack.push(child_path);
-                    } else {
-                        file_count += 1;
-                        let blocks = meta.blocks();
-                        let alloc = blocks.saturating_mul(512);
-                        let logical = meta.len();
-
-                        let is_hardlinked = meta.nlink() > 1;
-                        let is_dup_hardlink = is_hardlinked && !seen_hardlinks.insert(id_key);
-                        if is_hardlinked && !is_dup_hardlink {
-                            hardlinked_files += 1;
-                        }
-                        if !is_dup_hardlink {
-                            allocated_bytes = allocated_bytes.saturating_add(alloc);
-                            logical_bytes = logical_bytes.saturating_add(logical);
-                            if logical > alloc && blocks > 0 {
-                                sparse_files += 1;
-                            }
-                        }
-                    }
-                }
-            }
+            return Ok(TrashPreflight {
+                path: canonical.display().to_string(),
+                name,
+                is_dir: false,
+                file_count: 1,
+                allocated_bytes,
+                logical_bytes,
+                hardlinked_files,
+                sparse_files,
+                purpose,
+                active_handles,
+                lsof_checked,
+                partial_inspection: false,
+            });
         }
+
+        // For directories, run `lsof` concurrently with the fast directory walk to cut wall time.
+        let (stats, lsof_raw) = std::thread::scope(|s| {
+            let lsof_handle = s.spawn(|| run_lsof_raw(None));
+            #[cfg(target_os = "macos")]
+            let walk = macos_bulk::walk_preflight_dir(&canonical, root_dev, root_identity);
+            #[cfg(not(target_os = "macos"))]
+            let walk = walk_preflight_dir_unix(&canonical, root_dev, root_identity);
+            let lsof_out = lsof_handle.join().ok().flatten();
+            (walk, lsof_out)
+        });
+
+        let (active_handles, lsof_checked) = match lsof_raw {
+            Some(buf) => (parse_lsof_handles(&buf, &stats.identities), true),
+            None => (Vec::new(), false),
+        };
+
+        Ok(TrashPreflight {
+            path: canonical.display().to_string(),
+            name,
+            is_dir: true,
+            file_count: stats.file_count,
+            allocated_bytes: stats.allocated_bytes,
+            logical_bytes: stats.logical_bytes,
+            hardlinked_files: stats.hardlinked_files,
+            sparse_files: stats.sparse_files,
+            purpose,
+            active_handles,
+            lsof_checked,
+            partial_inspection: stats.partial_inspection,
+        })
     }
 
     #[cfg(not(unix))]
     {
-        if !is_dir {
-            file_count = 1;
-            logical_bytes = root_meta.len();
-            allocated_bytes = root_meta.len();
-        }
+        let (file_count, allocated_bytes, logical_bytes) = if !is_dir {
+            (1, root_meta.len(), root_meta.len())
+        } else {
+            (0, 0, 0)
+        };
+        Ok(TrashPreflight {
+            path: canonical.display().to_string(),
+            name,
+            is_dir,
+            file_count,
+            allocated_bytes,
+            logical_bytes,
+            hardlinked_files: 0,
+            sparse_files: 0,
+            purpose,
+            active_handles: Vec::new(),
+            lsof_checked: false,
+            partial_inspection: false,
+        })
     }
-
-    let (active_handles, lsof_checked) = probe_lsof_handles(&identities);
-
-    Ok(TrashPreflight {
-        path: canonical.display().to_string(),
-        name,
-        is_dir,
-        file_count,
-        allocated_bytes,
-        logical_bytes,
-        hardlinked_files,
-        sparse_files,
-        purpose,
-        active_handles,
-        lsof_checked,
-        partial_inspection,
-    })
 }
 
 /// Open macOS System Settings -> Privacy & Security -> Full Disk Access.
@@ -498,5 +1277,106 @@ pub fn open_full_disk_access_settings() -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
         Err("仅 macOS 支持此设置".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    fn write_bytes(path: &Path, size: usize) {
+        let mut f = File::create(path).unwrap();
+        f.write_all(&vec![0x5Au8; size]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    #[test]
+    fn inspect_trash_target_fast_single_file_detects_open_handle_and_hardlink() {
+        let tmp = TempDir::new().unwrap();
+        let f1 = tmp.path().join("single.bin");
+        let f2 = tmp.path().join("single_hl.bin");
+        write_bytes(&f1, 32 * 1024);
+        fs::hard_link(&f1, &f2).unwrap();
+
+        // Open handle on f1, inspect hardlinked sibling f2 -> targeted lsof still matches by (dev, ino).
+        let _open = File::open(&f1).unwrap();
+        let pre = inspect_trash_target(&f2).unwrap();
+        assert!(!pre.is_dir);
+        assert_eq!(pre.file_count, 1);
+        assert_eq!(pre.hardlinked_files, 1);
+        assert!(pre.allocated_bytes > 0);
+        assert_eq!(pre.logical_bytes, 32 * 1024);
+        if pre.lsof_checked {
+            let my_pid = std::process::id().to_string();
+            assert!(
+                pre.active_handles.iter().any(|h| h.pid == my_pid),
+                "expected active_handles to include PID {}, got {:?}",
+                my_pid,
+                pre.active_handles
+            );
+        }
+        drop(_open);
+
+        // Once closed, targeted lsof should report lsof_checked = true and no handles from this PID.
+        let closed_pre = inspect_trash_target(&f2).unwrap();
+        assert!(closed_pre.lsof_checked);
+        let my_pid = std::process::id().to_string();
+        assert!(!closed_pre.active_handles.iter().any(|h| h.pid == my_pid));
+    }
+
+    #[test]
+    fn inspect_trash_target_dir_walks_bulk_dedups_hardlinks_and_detects_handles() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("cache_dir");
+        let nested = dir.join("sub");
+        fs::create_dir_all(&nested).unwrap();
+
+        let f1 = dir.join("a.bin");
+        let f2 = nested.join("b.bin");
+        let hl = nested.join("a_link.bin");
+        write_bytes(&f1, 64 * 1024);
+        write_bytes(&f2, 32 * 1024);
+        fs::hard_link(&f1, &hl).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&f1, dir.join("sym.bin")).unwrap();
+
+        let _open = File::open(&f2).unwrap();
+        let pre = inspect_trash_target(&dir).unwrap();
+        assert!(pre.is_dir);
+        assert_eq!(pre.file_count, 3);
+        assert_eq!(pre.hardlinked_files, 1);
+        assert_eq!(pre.logical_bytes, 96 * 1024);
+        assert!(pre.allocated_bytes > 0);
+        assert!(!pre.partial_inspection);
+
+        if pre.lsof_checked {
+            let my_pid = std::process::id().to_string();
+            assert!(
+                pre.active_handles.iter().any(|h| h.pid == my_pid),
+                "expected active_handles to include PID {}, got {:?}",
+                my_pid,
+                pre.active_handles
+            );
+        }
+    }
+
+    #[test]
+    fn native_action_helpers_validate_nonexistent_paths_and_measure_trash() {
+        let missing = Path::new("/nonexistent_disk_map_test_path_xyz");
+        assert!(open_in_terminal(missing).is_err());
+        assert!(quick_look(missing).is_err());
+
+        // Bounded dir measurement works on a real directory.
+        let tmp = TempDir::new().unwrap();
+        write_bytes(&tmp.path().join("trash_item.bin"), 64 * 1024);
+        let bytes = measure_dir_bytes_bounded(tmp.path(), Duration::from_secs(1), 100);
+        assert!(bytes >= 64 * 1024);
+
+        // `measure_trash_bytes` never panics even if ~/.Trash is TCC-restricted or empty.
+        let _ = measure_trash_bytes();
     }
 }

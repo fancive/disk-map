@@ -8,6 +8,7 @@ license.workspace = true
 bincode.workspace = true
 crossbeam-deque.workspace = true
 libc.workspace = true
+lz4_flex.workspace = true
 plist.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true

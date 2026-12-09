@@ -10,7 +10,8 @@ pub mod snapshot;
 pub mod volume;
 
 pub use actions::{
-    inspect_trash_target, is_path_within_root, move_to_trash, open_full_disk_access_settings,
+    inspect_trash_target, is_path_within_root, measure_trash_bytes, move_to_trash,
+    open_full_disk_access_settings, open_in_terminal, open_trash_in_finder, quick_look,
     reveal_in_finder, ActiveHandle, TrashPreflight,
 };
 pub use compat::export_disk_audit_compat;
@@ -25,9 +26,11 @@ pub use macos_scan::{
     LiveScanPreview, LiveTopEntry, ScanOptions, ShardedInodeSet,
 };
 pub use model::{
-    AccessError, ApfsContainerLedger, ApfsVolumeEntry, BreadcrumbItem, DeepCulprit, DirNode,
-    DiskRowItem, ExcludedEntry, FileEntry, PhysicalLedger, ScanMode, ScanProgress, ScanSnapshot,
-    SearchResult, TreeItemKind, TreemapNodeView, ViewPayload, VolumeSummary,
+    classify_file_category_bytes, AccessError, ApfsContainerLedger, ApfsLocalSnapshot,
+    ApfsVolumeEntry, BreadcrumbItem, CategoryBucket, DeepCulprit, DirNode, DiskRowItem,
+    ExcludedEntry, FileCategory, FileCategoryStat, FileEntry, MountedVolume, PhysicalLedger,
+    ScanMode, ScanProgress, ScanSnapshot, SearchResult, SummaryKind, TreeItemKind, TreemapNodeView,
+    ViewPayload, VolumeSummary,
 };
 pub use policy::{
     canonical_data_path, classify_path_purpose, default_cloud_exclusions,
@@ -36,7 +39,8 @@ pub use policy::{
 };
 pub use snapshot::{default_cache_dir, load_snapshot, save_snapshot, snapshot_file_for_root};
 pub use volume::{
-    measure_volume, measure_volume_and_ledger, measure_volume_with_ledger, probe_physical_ledger,
+    estimate_purgeable_bytes, list_mounted_volumes, measure_volume, measure_volume_and_ledger,
+    measure_volume_with_ledger, probe_physical_ledger,
 };
 
 #[cfg(test)]
@@ -921,6 +925,7 @@ mod tests {
             system_reserved_bytes: 10_000_000_000,
             available_bytes: 339_000_000_000,
             purgeable_bytes: 0,
+            scanned_overcount_bytes: 0,
         };
 
         let view = build_live_view_payload(&preview, vol, None, false, true);
@@ -1552,6 +1557,9 @@ mod tests {
             skipped_other_volumes: 0,
             skipped_symlinks: 0,
             hardlink_dedup_count: 0,
+            dataless_file_count: 0,
+            file_categories: Vec::new(),
+            hardlink_owners: Vec::new(),
             cancelled: false,
         };
 
@@ -1794,6 +1802,532 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bulk_entry_reader_rejects_truncated_and_oob_buffers() {
+        use crate::macos_scan::bulk_parser::{
+            parse_bulk_entries, AttrReference, AttributeSet, ATTR_CMN_DEVID, ATTR_CMN_ERROR,
+            ATTR_CMN_FILEID, ATTR_CMN_FLAGS, ATTR_CMN_MODTIME, ATTR_CMN_NAME, ATTR_CMN_OBJTYPE,
+            ATTR_CMN_RETURNED_ATTRS, ATTR_FILE_ALLOCSIZE, ATTR_FILE_DATALENGTH,
+            ATTR_FILE_LINKCOUNT, SF_DATALESS, VREG,
+        };
+
+        fn push_struct<T: Copy>(out: &mut Vec<u8>, val: &T) {
+            let bytes = unsafe {
+                std::slice::from_raw_parts((val as *const T) as *const u8, std::mem::size_of::<T>())
+            };
+            out.extend_from_slice(bytes);
+        }
+
+        // 1. Empty and sub-header buffers must produce zero entries without panicking.
+        let mut hit_count = 0usize;
+        parse_bulk_entries(&[], 10, 42, |_| hit_count += 1);
+        parse_bulk_entries(&[1, 2], 10, 42, |_| hit_count += 1);
+        assert_eq!(hit_count, 0);
+
+        // 2. Entry length 0, < 4, or > buf.len() must stop cleanly.
+        for bad_len in [0u32, 3u32, 9999u32] {
+            let mut b = Vec::new();
+            b.extend_from_slice(&bad_len.to_le_bytes());
+            b.extend_from_slice(&[0u8; 32]);
+            parse_bulk_entries(&b, 4, 42, |_| hit_count += 1);
+        }
+        assert_eq!(hit_count, 0);
+
+        // 3. Truncated AttributeSet and truncated mid-entry fields must be rejected.
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(&12u32.to_le_bytes());
+        trunc.extend_from_slice(&[0u8; 8]);
+        parse_bulk_entries(&trunc, 1, 42, |_| hit_count += 1);
+        assert_eq!(hit_count, 0);
+
+        // 4. Malicious AttrReference offsets (negative before entry_start, past entry_end,
+        //    length > entry_len, i32::MIN / u32::MAX overflow) must all be rejected cleanly.
+        let bad_refs = [
+            AttrReference {
+                data_offset: -100,
+                length: 4,
+            },
+            AttrReference {
+                data_offset: i32::MIN,
+                length: 4,
+            },
+            AttrReference {
+                data_offset: 8,
+                length: u32::MAX,
+            },
+            AttrReference {
+                data_offset: 1000,
+                length: 4,
+            },
+            AttrReference {
+                data_offset: 8,
+                length: 64,
+            },
+        ];
+        for bad_ref in bad_refs {
+            let mut b = Vec::new();
+            let entry_len = (4
+                + std::mem::size_of::<AttributeSet>()
+                + std::mem::size_of::<AttrReference>()
+                + 8) as u32;
+            b.extend_from_slice(&entry_len.to_le_bytes());
+            let attr = AttributeSet {
+                commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME,
+                ..AttributeSet::default()
+            };
+            push_struct(&mut b, &attr);
+            push_struct(&mut b, &bad_ref);
+            b.extend_from_slice(b"abc\0\0\0\0\0");
+            parse_bulk_entries(&b, 1, 42, |_| hit_count += 1);
+        }
+        assert_eq!(hit_count, 0);
+
+        // 5. Valid entry with all attributes (including ATTR_CMN_FLAGS = SF_DATALESS in exact
+        //    macOS SDK order between MODTIME and FILEID) followed by a truncated entry.
+        let mut valid_entry = Vec::new();
+        valid_entry.extend_from_slice(&0u32.to_le_bytes()); // placeholder entry_len
+        let attr = AttributeSet {
+            commonattr: ATTR_CMN_RETURNED_ATTRS
+                | ATTR_CMN_NAME
+                | ATTR_CMN_DEVID
+                | ATTR_CMN_OBJTYPE
+                | ATTR_CMN_MODTIME
+                | ATTR_CMN_FLAGS
+                | ATTR_CMN_FILEID
+                | ATTR_CMN_ERROR,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE | ATTR_FILE_DATALENGTH,
+            forkattr: 0,
+        };
+        push_struct(&mut valid_entry, &attr);
+        let name_ref_pos = valid_entry.len();
+        push_struct(&mut valid_entry, &AttrReference::default()); // patched below
+        let dev_i32: i32 = 42;
+        push_struct(&mut valid_entry, &dev_i32);
+        push_struct(&mut valid_entry, &VREG);
+        let ts = libc::timespec {
+            tv_sec: 1_700_000_123,
+            tv_nsec: 0,
+        };
+        push_struct(&mut valid_entry, &ts);
+        push_struct(&mut valid_entry, &SF_DATALESS);
+        let file_id: u64 = 0x1122_3344_5566_7788;
+        push_struct(&mut valid_entry, &file_id);
+        let entry_err: u32 = 0;
+        push_struct(&mut valid_entry, &entry_err);
+        let link_count: u32 = 2;
+        push_struct(&mut valid_entry, &link_count);
+        let alloc_size: i64 = 16_384;
+        push_struct(&mut valid_entry, &alloc_size);
+        let data_len: i64 = 12_345;
+        push_struct(&mut valid_entry, &data_len);
+
+        let name_offset = (valid_entry.len() - name_ref_pos) as i32;
+        let name_raw = b"cloud.mp4\0";
+        valid_entry.extend_from_slice(name_raw);
+        let total_len = valid_entry.len() as u32;
+        valid_entry[0..4].copy_from_slice(&total_len.to_le_bytes());
+        let patched_ref = AttrReference {
+            data_offset: name_offset,
+            length: name_raw.len() as u32,
+        };
+        let patched_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&patched_ref as *const AttrReference) as *const u8,
+                std::mem::size_of::<AttrReference>(),
+            )
+        };
+        valid_entry[name_ref_pos..name_ref_pos + patched_bytes.len()]
+            .copy_from_slice(patched_bytes);
+
+        // Append a truncated second entry whose claimed length exceeds buffer.
+        valid_entry.extend_from_slice(&512u32.to_le_bytes());
+        valid_entry.extend_from_slice(&[0xFFu8; 10]);
+
+        let mut parsed = Vec::new();
+        parse_bulk_entries(&valid_entry, 2, 42, |e| parsed.push(e));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name_bytes, b"cloud.mp4");
+        assert_eq!(parsed[0].dev_id, 42);
+        assert_eq!(parsed[0].obj_type, VREG);
+        assert_eq!(parsed[0].mtime_secs, 1_700_000_123);
+        assert_eq!(parsed[0].flags, SF_DATALESS);
+        assert_eq!(parsed[0].file_id, file_id);
+        assert_eq!(parsed[0].entry_err, 0);
+        assert_eq!(parsed[0].link_count, 2);
+        assert_eq!(parsed[0].alloc_size, 16_384);
+        assert_eq!(parsed[0].data_len, 12_345);
+    }
+
+    #[test]
+    fn snapshot_v4_lz4_header_fast_rejects_bad_magic_and_roundtrips() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("media")).unwrap();
+        write_bytes(&root.join("media/clip.mp4"), 64 * 1024);
+
+        let mut snap = run_full_scan(root, &ScanOptions::default(), |_| {}).unwrap();
+        snap.dataless_file_count = 7;
+        snap.hardlink_owners.push((999_001, 0));
+
+        let cache = TempDir::new().unwrap();
+        let saved = save_snapshot(cache.path(), &snap).unwrap();
+
+        // Verify 16-byte header: MAGIC="DMAP", version=4 LE, flags=1 (LZ4) LE, reserved=0 LE.
+        let raw = fs::read(&saved).unwrap();
+        assert!(raw.len() > 16);
+        assert_eq!(&raw[0..4], b"DMAP");
+        assert_eq!(
+            u32::from_le_bytes(raw[4..8].try_into().unwrap()),
+            model::SNAPSHOT_SCHEMA_VERSION
+        );
+        assert_eq!(
+            u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+            snapshot::SNAPSHOT_FLAG_LZ4
+        );
+        assert_eq!(u32::from_le_bytes(raw[12..16].try_into().unwrap()), 0);
+
+        let loaded = load_snapshot(cache.path(), root).expect("v4 LZ4 snapshot should round-trip");
+        assert_eq!(loaded.schema_version, 4);
+        assert_eq!(loaded.dataless_file_count, 7);
+        assert_eq!(loaded.file_categories, snap.file_categories);
+        assert_eq!(loaded.hardlink_owners, snap.hardlink_owners);
+        assert_eq!(
+            loaded.nodes[0].total_allocated_bytes,
+            snap.nodes[0].total_allocated_bytes
+        );
+
+        // Fast-reject wrong magic.
+        let mut bad_magic = raw.clone();
+        bad_magic[0..4].copy_from_slice(b"NOPE");
+        fs::write(&saved, &bad_magic).unwrap();
+        assert!(load_snapshot(cache.path(), root).is_none());
+
+        // Fast-reject wrong schema version (e.g. v3).
+        let mut bad_ver = raw.clone();
+        bad_ver[4..8].copy_from_slice(&3u32.to_le_bytes());
+        fs::write(&saved, &bad_ver).unwrap();
+        assert!(load_snapshot(cache.path(), root).is_none());
+
+        // Fast-reject unknown flags.
+        let mut bad_flags = raw.clone();
+        bad_flags[8..12].copy_from_slice(&99u32.to_le_bytes());
+        fs::write(&saved, &bad_flags).unwrap();
+        assert!(load_snapshot(cache.path(), root).is_none());
+
+        // Fast-reject truncated file (< 16 bytes).
+        fs::write(&saved, &raw[..8]).unwrap();
+        assert!(load_snapshot(cache.path(), root).is_none());
+    }
+
+    #[test]
+    fn arena_compaction_conserves_bytes_and_remaps_ids() {
+        let mut nodes = Vec::new();
+        nodes.push(DirNode {
+            id: 0,
+            parent: None,
+            name: "root".to_string(),
+            dev: 1,
+            ino: 1,
+            self_allocated_bytes: 1000,
+            total_allocated_bytes: 0,
+            direct_file_count: 1,
+            total_file_count: 0,
+            total_dir_count: 0,
+            self_dir_count: 0,
+            mtime_secs: 1_700_000_000,
+            complete: true,
+            alive: true,
+            aggregated: false,
+            fast_summarized: false,
+            children: Vec::new(),
+            top_files: Vec::new(),
+        });
+
+        // Add 1200 dead tombstones (indices 1..=1200) and 50 alive dirs (1201..=1250),
+        // with nested grandchildren under the first alive dir.
+        let mut root_children = Vec::new();
+        for i in 1..=1200u32 {
+            nodes.push(DirNode {
+                id: i,
+                parent: Some(0),
+                name: String::new(),
+                dev: 1,
+                ino: i as u64 + 10,
+                self_allocated_bytes: 9999,
+                total_allocated_bytes: 9999,
+                direct_file_count: 1,
+                total_file_count: 1,
+                total_dir_count: 0,
+                self_dir_count: 0,
+                mtime_secs: 0,
+                complete: true,
+                alive: false,
+                aggregated: false,
+                fast_summarized: false,
+                children: Vec::new(),
+                top_files: Vec::new(),
+            });
+        }
+        let mut alive_old_ids = Vec::new();
+        for k in 0..50u32 {
+            let id = nodes.len() as u32;
+            alive_old_ids.push(id);
+            root_children.push(id);
+            nodes.push(DirNode {
+                id,
+                parent: Some(0),
+                name: format!("alive_{:02}", k),
+                dev: 1,
+                ino: id as u64 + 1000,
+                self_allocated_bytes: (k as u64 + 1) * 4096,
+                total_allocated_bytes: 0,
+                direct_file_count: 2,
+                total_file_count: 0,
+                total_dir_count: 0,
+                self_dir_count: 0,
+                mtime_secs: 1_700_000_000,
+                complete: true,
+                alive: true,
+                aggregated: false,
+                fast_summarized: false,
+                children: Vec::new(),
+                top_files: Vec::new(),
+            });
+        }
+        // Add a grandchild under alive_00.
+        let first_alive_old = alive_old_ids[0];
+        let grand_old = nodes.len() as u32;
+        nodes.push(DirNode {
+            id: grand_old,
+            parent: Some(first_alive_old),
+            name: "grandchild".to_string(),
+            dev: 1,
+            ino: 999_999,
+            self_allocated_bytes: 65_536,
+            total_allocated_bytes: 0,
+            direct_file_count: 3,
+            total_file_count: 0,
+            total_dir_count: 0,
+            self_dir_count: 0,
+            mtime_secs: 1_700_000_000,
+            complete: true,
+            alive: true,
+            aggregated: false,
+            fast_summarized: false,
+            children: Vec::new(),
+            top_files: Vec::new(),
+        });
+        nodes[first_alive_old as usize].children.push(grand_old);
+        nodes[0].children = root_children;
+
+        let mut snap = ScanSnapshot {
+            schema_version: model::SNAPSHOT_SCHEMA_VERSION,
+            root_path: "/Users/test".to_string(),
+            root_dev: 1,
+            fsevent_id: 1,
+            scanned_at_unix: 1_700_000_000,
+            full_verified_at_unix: 1_700_000_000,
+            include_cloud: false,
+            summarize_small: true,
+            excluded_paths: Vec::new(),
+            last_mode: ScanMode::Full,
+            last_duration_ms: 1,
+            last_dirty_dirs: 0,
+            nodes,
+            errors: Vec::new(),
+            skipped_other_volumes: 0,
+            skipped_symlinks: 0,
+            hardlink_dedup_count: 0,
+            dataless_file_count: 0,
+            file_categories: Vec::new(),
+            hardlink_owners: vec![(101, 5), (202, grand_old), (303, first_alive_old)],
+            cancelled: false,
+        };
+        snap.recompute_all_totals();
+
+        let before_bytes = snap.nodes[0].total_allocated_bytes;
+        let before_files = snap.nodes[0].total_file_count;
+        let before_dirs = snap.nodes[0].total_dir_count;
+        let before_grand_bytes = snap.nodes[grand_old as usize].total_allocated_bytes;
+
+        assert!(snap.compact_if_needed());
+        assert_eq!(snap.nodes.len(), 52); // root + 50 alive + 1 grandchild
+        assert!(snap.nodes.iter().all(|n| n.alive));
+        for (idx, n) in snap.nodes.iter().enumerate() {
+            assert_eq!(n.id, idx as u32);
+        }
+        assert_eq!(snap.nodes[0].parent, None);
+        assert_eq!(snap.nodes[0].total_allocated_bytes, before_bytes);
+        assert_eq!(snap.nodes[0].total_file_count, before_files);
+        assert_eq!(snap.nodes[0].total_dir_count, before_dirs);
+
+        let new_first = snap
+            .find_node_by_path("/Users/test/alive_00")
+            .expect("alive_00 must still be findable");
+        let new_grand = snap
+            .find_node_by_path("/Users/test/alive_00/grandchild")
+            .expect("grandchild must still be findable");
+        assert_eq!(snap.nodes[new_grand as usize].parent, Some(new_first));
+        assert_eq!(
+            snap.nodes[new_grand as usize].total_allocated_bytes,
+            before_grand_bytes
+        );
+
+        // Dead owner (5) dropped; surviving owners remapped to new IDs.
+        assert_eq!(
+            snap.hardlink_owners,
+            vec![(202, new_grand), (303, new_first)]
+        );
+        // Second call is a no-op.
+        assert!(!snap.compact_if_needed());
+    }
+
+    #[test]
+    fn expand_and_refresh_preserve_cross_directory_hardlink_dedup() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+
+        let store_dir = root.join("pnpm-store");
+        let pkg_dir = root.join("project/node_modules/pkg/lib/deep");
+        fs::create_dir_all(&store_dir).unwrap();
+        fs::create_dir_all(&pkg_dir).unwrap();
+
+        let shared = store_dir.join("shared.js");
+        let linked = pkg_dir.join("shared.js");
+        let own = pkg_dir.join("own.js");
+        write_bytes(&shared, 128 * 1024);
+        fs::hard_link(&shared, &linked).unwrap();
+        write_bytes(&own, 64 * 1024);
+
+        let expected_shared = fs::symlink_metadata(&shared).unwrap().blocks() * 512;
+        let expected_own = fs::symlink_metadata(&own).unwrap().blocks() * 512;
+        let expected_total = expected_shared + expected_own;
+
+        let mut snap = run_full_scan(root, &ScanOptions::default(), |_| {}).unwrap();
+        let snap_root = std::path::PathBuf::from(&snap.root_path);
+        let nm_path = snap_root.join("project/node_modules");
+        let store_snap_path = snap_root.join("pnpm-store");
+        let nm_id = snap
+            .find_node_by_path(&nm_path.to_string_lossy())
+            .expect("node_modules node must exist");
+
+        assert!(snap.nodes[nm_id as usize].fast_summarized);
+        assert_eq!(snap.nodes[0].total_allocated_bytes, expected_total);
+        assert_eq!(snap.hardlink_dedup_count, 1);
+        assert_eq!(snap.hardlink_owners.len(), 1);
+
+        // Expanding fast-summarized node_modules must NOT double-count the hardlink in pnpm-store.
+        assert!(expand_node_subtree(&mut snap, nm_id).unwrap());
+        assert!(!snap.nodes[nm_id as usize].fast_summarized);
+        assert_eq!(snap.nodes[0].total_allocated_bytes, expected_total);
+
+        // Refreshing node_modules must preserve exact total.
+        refresh_subtree(&mut snap, &nm_path).unwrap();
+        assert_eq!(snap.nodes[0].total_allocated_bytes, expected_total);
+
+        // Refreshing the other sibling (pnpm-store) must neither double-count nor drop bytes.
+        refresh_subtree(&mut snap, &store_snap_path).unwrap();
+        assert_eq!(snap.nodes[0].total_allocated_bytes, expected_total);
+
+        // Removing the non-hardlinked file drops total by exactly expected_own.
+        fs::remove_file(&own).unwrap();
+        apply_path_removed(
+            &mut snap,
+            &snap_root.join("project/node_modules/pkg/lib/deep/own.js"),
+        );
+        assert_eq!(snap.nodes[0].total_allocated_bytes, expected_shared);
+    }
+
+    #[test]
+    fn file_category_buckets_sum_cleanly() {
+        assert_eq!(
+            classify_file_category_bytes(b"MOVIE.MP4"),
+            FileCategory::Video
+        );
+        assert_eq!(
+            classify_file_category_bytes(b"track.FLAC"),
+            FileCategory::Audio
+        );
+        assert_eq!(
+            classify_file_category_bytes(b"photo.heic"),
+            FileCategory::Image
+        );
+        assert_eq!(
+            classify_file_category_bytes(b"installer.DMG"),
+            FileCategory::ArchiveInstaller
+        );
+        assert_eq!(
+            classify_file_category_bytes(b"ubuntu.qcow2"),
+            FileCategory::DiskImageVm
+        );
+        assert_eq!(
+            classify_file_category_bytes(b"qwen.SafeTensors"),
+            FileCategory::ModelWeights
+        );
+        assert_eq!(
+            classify_file_category_bytes(b"main.RS"),
+            FileCategory::CodeText
+        );
+        assert_eq!(
+            classify_file_category_bytes(b"report.PDF"),
+            FileCategory::Document
+        );
+        assert_eq!(
+            classify_file_category_bytes(b"libfoo.dylib"),
+            FileCategory::BinaryLib
+        );
+        assert_eq!(
+            classify_file_category_bytes(b".gitignore"),
+            FileCategory::Other
+        );
+        assert_eq!(classify_file_category_bytes(b"README"), FileCategory::Other);
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("media")).unwrap();
+        fs::create_dir_all(root.join("node_modules/a/b/c")).unwrap();
+
+        let v1 = root.join("media/clip.mp4");
+        write_bytes(&v1, 128 * 1024);
+        fs::hard_link(&v1, root.join("media/clip_hl.mp4")).unwrap();
+        write_bytes(&root.join("media/song.mp3"), 64 * 1024);
+        write_bytes(&root.join("media/weights.gguf"), 96 * 1024);
+        write_bytes(&root.join("node_modules/a/b/c/index.ts"), 32 * 1024);
+        write_bytes(&root.join("node_modules/a/b/c/data.custom"), 16 * 1024);
+
+        for summarize_small in [true, false] {
+            let opts = ScanOptions {
+                summarize_small,
+                ..ScanOptions::default()
+            };
+            let snap = run_full_scan(root, &opts, |_| {}).unwrap();
+            let cat_bytes_sum: u64 = snap.file_categories.iter().map(|c| c.allocated_bytes).sum();
+            let cat_files_sum: u64 = snap.file_categories.iter().map(|c| c.file_count).sum();
+            assert_eq!(cat_bytes_sum, snap.nodes[0].total_allocated_bytes);
+            assert_eq!(cat_files_sum, snap.nodes[0].total_file_count);
+            assert!(snap
+                .file_categories
+                .iter()
+                .any(|c| c.category == FileCategory::Video));
+            assert!(snap
+                .file_categories
+                .iter()
+                .any(|c| c.category == FileCategory::CodeText));
+            assert!(snap
+                .file_categories
+                .iter()
+                .any(|c| c.category == FileCategory::ModelWeights));
+
+            let vol = measure_volume(root, snap.nodes[0].total_allocated_bytes, false);
+            let view = snap.build_view(0, 3, vol);
+            assert_eq!(view.file_categories, snap.file_categories);
+            assert_eq!(view.total_direct_rows, view.direct_rows.len());
+            assert_eq!(view.total_largest_files, view.largest_files.len());
         }
     }
 }

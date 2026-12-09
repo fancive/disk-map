@@ -1,11 +1,16 @@
 use crate::model::{ScanSnapshot, SNAPSHOT_SCHEMA_VERSION};
+use lz4_flex::frame::{FrameDecoder, FrameEncoder};
 use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
+
+pub const SNAPSHOT_MAGIC: &[u8; 4] = b"DMAP";
+pub const SNAPSHOT_FLAG_LZ4: u32 = 1;
+const SNAPSHOT_HEADER_LEN: usize = 16;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const STALE_TMP_AGE: Duration = Duration::from_secs(3600);
@@ -105,8 +110,22 @@ pub fn save_snapshot(cache_dir: &Path, snapshot: &ScanSnapshot) -> Result<PathBu
         let file =
             File::create(&tmp).map_err(|e| format!("写入快照失败 {}: {}", tmp.display(), e))?;
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
-        bincode::serialize_into(&mut writer, snapshot)
+
+        let mut header = [0u8; SNAPSHOT_HEADER_LEN];
+        header[0..4].copy_from_slice(SNAPSHOT_MAGIC);
+        header[4..8].copy_from_slice(&SNAPSHOT_SCHEMA_VERSION.to_le_bytes());
+        header[8..12].copy_from_slice(&SNAPSHOT_FLAG_LZ4.to_le_bytes());
+        header[12..16].copy_from_slice(&0u32.to_le_bytes());
+        writer
+            .write_all(&header)
+            .map_err(|e| format!("写入快照头失败: {}", e))?;
+
+        let mut encoder = FrameEncoder::new(writer);
+        bincode::serialize_into(&mut encoder, snapshot)
             .map_err(|e| format!("序列化快照失败: {}", e))?;
+        let mut writer = encoder
+            .finish()
+            .map_err(|e| format!("完成快照压缩失败: {}", e))?;
         writer
             .flush()
             .map_err(|e| format!("刷新快照缓冲区失败: {}", e))?;
@@ -134,8 +153,24 @@ pub fn save_snapshot(cache_dir: &Path, snapshot: &ScanSnapshot) -> Result<PathBu
 
 fn load_snapshot_from_file(path: &Path, canonical_root: &str) -> Option<ScanSnapshot> {
     let file = File::open(path).ok()?;
-    let reader = BufReader::with_capacity(256 * 1024, file);
-    let snap: ScanSnapshot = bincode::deserialize_from(reader).ok()?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+
+    let mut header = [0u8; SNAPSHOT_HEADER_LEN];
+    reader.read_exact(&mut header).ok()?;
+    if &header[0..4] != SNAPSHOT_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(header[4..8].try_into().ok()?);
+    if version != SNAPSHOT_SCHEMA_VERSION {
+        return None;
+    }
+    let flags = u32::from_le_bytes(header[8..12].try_into().ok()?);
+    if flags != SNAPSHOT_FLAG_LZ4 {
+        return None;
+    }
+
+    let decoder = FrameDecoder::new(reader);
+    let snap: ScanSnapshot = bincode::deserialize_from(decoder).ok()?;
     if snap.schema_version != SNAPSHOT_SCHEMA_VERSION {
         return None;
     }

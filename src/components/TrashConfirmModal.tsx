@@ -25,12 +25,15 @@ export function TrashConfirmModal({
   const [checking, setChecking] = useState(true);
   const [preflight, setPreflight] = useState<TrashPreflight | null>(null);
   const [preflightError, setPreflightError] = useState<string | null>(null);
+  const [recheckSeq, setRecheckSeq] = useState(0);
+  const [forceWithHandles, setForceWithHandles] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     setChecking(true);
     setPreflight(null);
     setPreflightError(null);
+    setForceWithHandles(false);
 
     inspectTrashTarget(path)
       .then((result) => {
@@ -51,7 +54,7 @@ export function TrashConfirmModal({
     return () => {
       cancelled = true;
     };
-  }, [path]);
+  }, [path, recheckSeq]);
 
   const activeHandles = preflight?.active_handles ?? [];
   const hasActiveHandles = activeHandles.length > 0;
@@ -59,7 +62,8 @@ export function TrashConfirmModal({
   const extraHandleCount = Math.max(0, activeHandles.length - visibleHandles.length);
   const hasHardlinks = Boolean(preflight && preflight.hardlinked_files > 0);
   const hasSparse = Boolean(preflight && preflight.sparse_files > 0);
-  const confirmDisabled = busy || checking || hasActiveHandles || Boolean(preflightError);
+  const confirmDisabled =
+    busy || checking || Boolean(preflightError) || (hasActiveHandles && !forceWithHandles);
 
   return (
     <div
@@ -120,13 +124,33 @@ export function TrashConfirmModal({
 
               {hasActiveHandles && (
                 <div className="modal-preflight-warning" role="alert">
-                  <div className="modal-preflight-warning-title">
-                    {messages.trashModal.activeHandlesTitle}
+                  <div className="modal-preflight-warning-header">
+                    <div className="modal-preflight-warning-title">
+                      {messages.trashModal.activeHandlesTitle}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-recheck"
+                      onClick={() => setRecheckSeq((seq) => seq + 1)}
+                      disabled={busy || checking}
+                    >
+                      {messages.trashModal.recheck}
+                    </button>
                   </div>
                   <ul className="modal-handle-list">
                     {visibleHandles.map((handle) => (
-                      <li key={`${handle.pid}-${handle.command}-${handle.path}`}>
-                        PID {handle.pid} · {handle.command}
+                      <li
+                        key={`${handle.pid}-${handle.command}-${handle.path}`}
+                        className="modal-handle-item"
+                      >
+                        <div className="modal-handle-proc">
+                          PID {handle.pid} · {handle.command}
+                        </div>
+                        {handle.path && (
+                          <div className="modal-handle-path" title={handle.path}>
+                            {formatHandlePath(handle.path, path)}
+                          </div>
+                        )}
                       </li>
                     ))}
                   </ul>
@@ -135,6 +159,15 @@ export function TrashConfirmModal({
                       {messages.trashModal.activeHandlesMore(extraHandleCount)}
                     </div>
                   )}
+                  <label className={`modal-force-checkbox${busy ? " is-disabled" : ""}`}>
+                    <input
+                      type="checkbox"
+                      checked={forceWithHandles}
+                      onChange={(e) => setForceWithHandles(e.target.checked)}
+                      disabled={busy}
+                    />
+                    <span>{messages.trashModal.forceWithHandlesLabel}</span>
+                  </label>
                 </div>
               )}
 
@@ -167,4 +200,18 @@ export function TrashConfirmModal({
       </div>
     </div>
   );
+}
+
+function formatHandlePath(handlePath: string, targetPath: string): string {
+  const trimmedTarget =
+    targetPath.endsWith("/") && targetPath.length > 1 ? targetPath.slice(0, -1) : targetPath;
+  if (handlePath === trimmedTarget) {
+    const lastSlash = handlePath.lastIndexOf("/");
+    return lastSlash >= 0 ? handlePath.slice(lastSlash + 1) || handlePath : handlePath;
+  }
+  const prefix = trimmedTarget === "/" ? "/" : `${trimmedTarget}/`;
+  if (handlePath.startsWith(prefix)) {
+    return handlePath.slice(prefix.length);
+  }
+  return handlePath;
 }

@@ -227,6 +227,9 @@ export const en = {
       "Files are currently in use by running processes. Close them before moving to Trash.",
     activeHandlesMore: (count: number) =>
       `+${count} more active ${count === 1 ? "process" : "processes"}`,
+    recheck: "Re-check",
+    forceWithHandlesLabel:
+      "I understand these processes still have files open and want to move to Trash anyway. Physical disk space is only freed after those processes close and Trash is emptied.",
     hardlinksCaveat: (count: string) =>
       `Contains ${count} hard-linked files. Moving to Trash may not immediately reclaim the full reported space.`,
     sparseCaveat: (count: string) =>

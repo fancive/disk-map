@@ -225,6 +225,9 @@ export const zhCN: Messages = {
     purposePrefix: "用途提示",
     activeHandlesTitle: "以下进程正在使用目标中的文件，请先关闭后再移到废纸篓。",
     activeHandlesMore: (count: number) => `另有 ${count} 个占用进程`,
+    recheck: "重新检查",
+    forceWithHandlesLabel:
+      "我了解上述进程仍占用文件，仍要移到废纸篓（仅在相关进程关闭且清倒废纸篓后才会释放物理磁盘空间）。",
     hardlinksCaveat: (count: string) =>
       `包含 ${count} 个硬链接文件，移到废纸篓后可能不会立即释放全部统计空间。`,
     sparseCaveat: (count: string) =>
