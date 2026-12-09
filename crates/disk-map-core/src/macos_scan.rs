@@ -313,37 +313,31 @@ mod macos_bulk {
                     }
                 }
                 if returned.commonattr & ATTR_CMN_DEVID != 0 {
-                    let d = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i32)
-                    };
+                    let d =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i32) };
                     dev_id = d as u32 as u64;
                     cursor += 4;
                 }
                 if returned.commonattr & ATTR_CMN_OBJTYPE != 0 {
-                    obj_type = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32)
-                    };
+                    obj_type =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
                     cursor += 4;
                 }
                 if returned.commonattr & ATTR_CMN_MODTIME != 0 {
                     let ts = unsafe {
-                        std::ptr::read_unaligned(
-                            buf.as_ptr().add(cursor) as *const libc::timespec,
-                        )
+                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const libc::timespec)
                     };
                     mtime_secs = ts.tv_sec as i64;
                     cursor += std::mem::size_of::<libc::timespec>();
                 }
                 if returned.commonattr & ATTR_CMN_FILEID != 0 {
-                    file_id = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u64)
-                    };
+                    file_id =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u64) };
                     cursor += 8;
                 }
                 if returned.commonattr & ATTR_CMN_ERROR != 0 {
-                    entry_err = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32)
-                    };
+                    entry_err =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
                     cursor += 4;
                 }
 
@@ -352,22 +346,19 @@ mod macos_bulk {
                 let mut data_len: u64 = 0;
 
                 if returned.fileattr & ATTR_FILE_LINKCOUNT != 0 {
-                    link_count = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32)
-                    };
+                    link_count =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
                     cursor += 4;
                 }
                 if returned.fileattr & ATTR_FILE_ALLOCSIZE != 0 {
-                    let v = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i64)
-                    };
+                    let v =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i64) };
                     alloc_size = v.max(0) as u64;
                     cursor += 8;
                 }
                 if returned.fileattr & ATTR_FILE_DATALENGTH != 0 {
-                    let v = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i64)
-                    };
+                    let v =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i64) };
                     data_len = v.max(0) as u64;
                     let _ = cursor;
                 }
@@ -402,11 +393,9 @@ mod macos_bulk {
                         if alloc_size <= SMALL_FILE_BYTES {
                             out.small_file_count = out.small_file_count.saturating_add(1);
                         }
-                        if link_count > 1 && file_id != 0 {
-                            if !hardlinks.insert(file_id) {
-                                out.hardlink_dedup_count += 1;
-                                continue;
-                            }
+                        if link_count > 1 && file_id != 0 && !hardlinks.insert(file_id) {
+                            out.hardlink_dedup_count += 1;
+                            continue;
                         }
                         out.self_allocated_bytes =
                             out.self_allocated_bytes.saturating_add(alloc_size);
@@ -464,7 +453,7 @@ mod macos_bulk {
         }
 
         out.top_files
-            .sort_unstable_by(|a, b| b.allocated_bytes.cmp(&a.allocated_bytes));
+            .sort_unstable_by_key(|a| std::cmp::Reverse(a.allocated_bytes));
         out
     }
 
@@ -591,28 +580,24 @@ mod macos_bulk {
                     }
                 }
                 if returned.commonattr & ATTR_CMN_DEVID != 0 {
-                    let d = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i32)
-                    };
+                    let d =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i32) };
                     dev_id = d as u32 as u64;
                     cursor += 4;
                 }
                 if returned.commonattr & ATTR_CMN_OBJTYPE != 0 {
-                    obj_type = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32)
-                    };
+                    obj_type =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
                     cursor += 4;
                 }
                 if returned.commonattr & ATTR_CMN_FILEID != 0 {
-                    file_id = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u64)
-                    };
+                    file_id =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u64) };
                     cursor += 8;
                 }
                 if returned.commonattr & ATTR_CMN_ERROR != 0 {
-                    entry_err = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32)
-                    };
+                    entry_err =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
                     cursor += 4;
                 }
 
@@ -620,15 +605,13 @@ mod macos_bulk {
                 let mut alloc_size: u64 = 0;
 
                 if returned.fileattr & ATTR_FILE_LINKCOUNT != 0 {
-                    link_count = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32)
-                    };
+                    link_count =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
                     cursor += 4;
                 }
                 if returned.fileattr & ATTR_FILE_ALLOCSIZE != 0 {
-                    let v = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i64)
-                    };
+                    let v =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i64) };
                     alloc_size = v.max(0) as u64;
                     let _ = cursor;
                 }
@@ -662,11 +645,9 @@ mod macos_bulk {
                 match obj_type {
                     VREG => {
                         out.file_count = out.file_count.saturating_add(1);
-                        if link_count > 1 && file_id != 0 {
-                            if !hardlinks.insert(file_id) {
-                                out.hardlink_dedup_count += 1;
-                                continue;
-                            }
+                        if link_count > 1 && file_id != 0 && !hardlinks.insert(file_id) {
+                            out.hardlink_dedup_count += 1;
+                            continue;
                         }
                         out.allocated_bytes = out.allocated_bytes.saturating_add(alloc_size);
                     }
@@ -676,7 +657,8 @@ mod macos_bulk {
                                 continue;
                             }
                         }
-                        out.subdirs.push(dir_path.join(OsStr::from_bytes(name_bytes)));
+                        out.subdirs
+                            .push(dir_path.join(OsStr::from_bytes(name_bytes)));
                     }
                     VLNK => {
                         out.skipped_symlinks += 1;
@@ -718,6 +700,7 @@ mod macos_bulk {
         p
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_fd_fast<F>(
         fd: libc::c_int,
         root_dev: u64,
@@ -822,28 +805,24 @@ mod macos_bulk {
                     }
                 }
                 if returned.commonattr & ATTR_CMN_DEVID != 0 {
-                    let d = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i32)
-                    };
+                    let d =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i32) };
                     dev_id = d as u32 as u64;
                     cursor += 4;
                 }
                 if returned.commonattr & ATTR_CMN_OBJTYPE != 0 {
-                    obj_type = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32)
-                    };
+                    obj_type =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
                     cursor += 4;
                 }
                 if returned.commonattr & ATTR_CMN_FILEID != 0 {
-                    file_id = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u64)
-                    };
+                    file_id =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u64) };
                     cursor += 8;
                 }
                 if returned.commonattr & ATTR_CMN_ERROR != 0 {
-                    entry_err = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32)
-                    };
+                    entry_err =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
                     cursor += 4;
                 }
 
@@ -851,15 +830,13 @@ mod macos_bulk {
                 let mut alloc_size: u64 = 0;
 
                 if returned.fileattr & ATTR_FILE_LINKCOUNT != 0 {
-                    link_count = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32)
-                    };
+                    link_count =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const u32) };
                     cursor += 4;
                 }
                 if returned.fileattr & ATTR_FILE_ALLOCSIZE != 0 {
-                    let v = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i64)
-                    };
+                    let v =
+                        unsafe { std::ptr::read_unaligned(buf.as_ptr().add(cursor) as *const i64) };
                     alloc_size = v.max(0) as u64;
                     let _ = cursor;
                 }
@@ -892,11 +869,9 @@ mod macos_bulk {
                 match obj_type {
                     VREG => {
                         out.file_count = out.file_count.saturating_add(1);
-                        if link_count > 1 && file_id != 0 {
-                            if !hardlinks.insert(file_id) {
-                                out.hardlink_dedup_count += 1;
-                                continue;
-                            }
+                        if link_count > 1 && file_id != 0 && !hardlinks.insert(file_id) {
+                            out.hardlink_dedup_count += 1;
+                            continue;
                         }
                         out.allocated_bytes = out.allocated_bytes.saturating_add(alloc_size);
                     }
@@ -1239,7 +1214,7 @@ mod fallback_scan {
             }
         }
         out.top_files
-            .sort_unstable_by(|a, b| b.allocated_bytes.cmp(&a.allocated_bytes));
+            .sort_unstable_by_key(|a| std::cmp::Reverse(a.allocated_bytes));
         out
     }
 
@@ -1555,14 +1530,15 @@ pub fn build_live_view_payload(
     let mut other_bytes = preview.root_self_bytes.saturating_sub(top_files_sum);
     let mut other_files = 0u64;
     let mut other_dirs = 0u64;
-    let mut tree_children: Vec<TreemapNodeView> = Vec::with_capacity(candidates.len().min(MAX_LIVE_ITEMS) + 1);
+    let mut tree_children: Vec<TreemapNodeView> =
+        Vec::with_capacity(candidates.len().min(MAX_LIVE_ITEMS) + 1);
 
     for cand in candidates {
         let size = match cand {
             LiveCand::Dir(_, s) | LiveCand::File(_, s) => s,
         };
-        let keep = tree_children.len() < MAX_LIVE_ITEMS
-            && (size >= min_bytes || tree_children.len() < 4);
+        let keep =
+            tree_children.len() < MAX_LIVE_ITEMS && (size >= min_bytes || tree_children.len() < 4);
         if keep {
             match cand {
                 LiveCand::Dir(idx, _) => {
@@ -1695,9 +1671,9 @@ pub fn build_live_view_payload(
         direct_rows.push(row.clone());
         largest_files.push(row);
     }
-    direct_rows.sort_unstable_by(|a, b| b.allocated_bytes.cmp(&a.allocated_bytes));
+    direct_rows.sort_unstable_by_key(|a| std::cmp::Reverse(a.allocated_bytes));
     direct_rows.truncate(200);
-    largest_files.sort_unstable_by(|a, b| b.allocated_bytes.cmp(&a.allocated_bytes));
+    largest_files.sort_unstable_by_key(|a| std::cmp::Reverse(a.allocated_bytes));
 
     let current_dir_count = preview.total_dirs.saturating_sub(1);
     let tree = TreemapNodeView {
@@ -2067,8 +2043,7 @@ where
                                                 .fetch_add(res.allocated_bytes, Ordering::Relaxed);
                                         }
                                         if res.file_count > 0 {
-                                            slot.files
-                                                .fetch_add(res.file_count, Ordering::Relaxed);
+                                            slot.files.fetch_add(res.file_count, Ordering::Relaxed);
                                         }
                                         if sub_count > 0 {
                                             slot.dirs.fetch_add(sub_count, Ordering::Relaxed);
@@ -2089,8 +2064,7 @@ where
                                     .fetch_add(res.skipped_other_volumes, Ordering::Relaxed);
                             }
                             if res.skipped_symlinks > 0 {
-                                skipped_symlinks
-                                    .fetch_add(res.skipped_symlinks, Ordering::Relaxed);
+                                skipped_symlinks.fetch_add(res.skipped_symlinks, Ordering::Relaxed);
                             }
                             if res.hardlink_dedup_count > 0 {
                                 hardlink_dedup
@@ -2133,7 +2107,7 @@ where
 
                             pending.fetch_sub(1, Ordering::AcqRel);
 
-                            if dirs_now % 64 == 0 {
+                            if dirs_now & 63 == 0 {
                                 if let Ok(mut last) = last_emit.try_lock() {
                                     if last.elapsed().as_millis() >= 120 {
                                         *last = Instant::now();
@@ -2148,7 +2122,7 @@ where
                                     }
                                 }
                             }
-                            if dirs_now % 32 == 0 || dirs_now <= 16 {
+                            if dirs_now & 31 == 0 || dirs_now <= 16 {
                                 maybe_emit_live(
                                     dirs_now,
                                     files_now,
@@ -2266,8 +2240,8 @@ where
                                 let mut arena = nodes.lock().unwrap();
                                 let mut child_ids = Vec::with_capacity(kept_subdirs.len());
                                 for sub in kept_subdirs {
-                                    let is_fast = summarize_small
-                                        && is_known_small_file_component(&sub.name);
+                                    let is_fast =
+                                        summarize_small && is_known_small_file_component(&sub.name);
                                     let cid = arena.len() as u32;
                                     let child_top_slot = if let Some(ref mut slots) = init_top_slots
                                     {
@@ -2375,7 +2349,7 @@ where
                             pending.fetch_sub(1, Ordering::AcqRel);
 
                             // Emit throttled progress roughly every 120ms.
-                            if dirs_now % 64 == 0 {
+                            if dirs_now & 63 == 0 {
                                 if let Ok(mut last) = last_emit.try_lock() {
                                     if last.elapsed().as_millis() >= 120 {
                                         *last = Instant::now();
@@ -2390,7 +2364,7 @@ where
                                     }
                                 }
                             }
-                            if dirs_now % 32 == 0 || dirs_now <= 16 {
+                            if dirs_now & 31 == 0 || dirs_now <= 16 {
                                 maybe_emit_live(
                                     dirs_now,
                                     files_now,

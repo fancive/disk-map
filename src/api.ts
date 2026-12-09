@@ -8,7 +8,9 @@ import type {
   ExcludedEntry,
   PhysicalLedger,
   ScanProgress,
+  ScanStartedEvent,
   SearchResult,
+  TaggedScanEvent,
   TrashPreflight,
   TreemapNodeView,
   ViewPayload,
@@ -216,6 +218,22 @@ export async function pickDirectory(defaultPath?: string, title?: string): Promi
   return typeof selected === "string" ? selected : null;
 }
 
+function unpackTaggedEvent<T>(
+  raw: TaggedScanEvent<T> | T,
+): { scanId: number | null; payload: T } {
+  if (
+    raw !== null &&
+    typeof raw === "object" &&
+    "scan_id" in raw &&
+    typeof (raw as TaggedScanEvent<T>).scan_id === "number" &&
+    "payload" in raw
+  ) {
+    const tagged = raw as TaggedScanEvent<T>;
+    return { scanId: tagged.scan_id, payload: tagged.payload };
+  }
+  return { scanId: null, payload: raw as T };
+}
+
 export async function subscribeScanEvents(handlers: {
   onCachedView?: (view: ViewPayload) => void;
   onLiveView?: (view: ViewPayload) => void;
@@ -223,24 +241,53 @@ export async function subscribeScanEvents(handlers: {
 }): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   const unlisteners: UnlistenFn[] = [];
+  let maxScanId = 0;
+
+  const acceptScanId = (scanId: number | null): boolean => {
+    if (scanId === null) return true;
+    if (scanId < maxScanId) return false;
+    if (scanId > maxScanId) {
+      maxScanId = scanId;
+    }
+    return true;
+  };
+
+  unlisteners.push(
+    await listen<ScanStartedEvent>("disk-map://scan-started", (e) => {
+      const scanId = e.payload?.scan_id;
+      if (typeof scanId === "number" && scanId > maxScanId) {
+        maxScanId = scanId;
+      }
+    }),
+  );
+
   if (handlers.onCachedView) {
     unlisteners.push(
-      await listen<ViewPayload>("disk-map://cached-view", (e) => {
-        handlers.onCachedView?.(e.payload);
+      await listen<TaggedScanEvent<ViewPayload> | ViewPayload>("disk-map://cached-view", (e) => {
+        const { scanId, payload } = unpackTaggedEvent(e.payload);
+        if (acceptScanId(scanId)) {
+          handlers.onCachedView?.(payload);
+        }
       }),
     );
   }
   if (handlers.onLiveView) {
     unlisteners.push(
-      await listen<ViewPayload>("disk-map://live-view", (e) => {
-        handlers.onLiveView?.(e.payload);
+      await listen<TaggedScanEvent<ViewPayload> | ViewPayload>("disk-map://live-view", (e) => {
+        const { scanId, payload } = unpackTaggedEvent(e.payload);
+        if (acceptScanId(scanId)) {
+          handlers.onLiveView?.(payload);
+        }
       }),
     );
   }
   if (handlers.onProgress) {
     unlisteners.push(
-      await listen<ScanProgress>("disk-map://scan-progress", (e) => {
-        handlers.onProgress?.(e.payload);
+      await listen<TaggedScanEvent<ScanProgress> | ScanProgress>("disk-map://scan-progress", (e) => {
+        const { scanId, payload } = unpackTaggedEvent(e.payload);
+        if (acceptScanId(scanId)) {
+          handlers.onProgress?.(payload);
+        }
       }),
     );
   }

@@ -180,6 +180,7 @@ export function TopHeader({
                 <button
                   type="button"
                   role="menuitem"
+                  disabled={scanning}
                   onClick={() => {
                     setMenuOpen(false);
                     onRefreshFull();

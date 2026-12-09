@@ -1,4 +1,4 @@
-use crate::policy::{classify_path_purpose, PathPurpose};
+use crate::policy::{canonical_data_path, classify_path_purpose, PathPurpose};
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -35,33 +35,123 @@ pub struct TrashPreflight {
     pub partial_inspection: bool,
 }
 
-/// Validate that a trash target exists and is not a protected system root or home directory.
-fn validate_trash_target(path: &Path) -> Result<PathBuf, String> {
-    if !path.exists() {
+fn normalize_path_str(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn is_protected_system_or_home_path(
+    canonical: &Path,
+    home_override: Option<&str>,
+) -> bool {
+    const PROTECTED_SYSTEM_ROOTS: &[&str] = &[
+        "/",
+        "/System",
+        "/System/Volumes/Data",
+        "/Users",
+        "/Applications",
+        "/Library",
+        "/private",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/etc",
+        "/private/etc",
+        "/var",
+        "/private/var",
+        "/opt",
+        "/Volumes",
+    ];
+    const PROTECTED_HOME_SUBDIRS: &[&str] = &["", "Library", ".Trash", ".ssh", ".gnupg"];
+
+    let s = normalize_path_str(canonical);
+    let norm = canonical_data_path(canonical);
+    let norm_s = normalize_path_str(&norm);
+
+    if PROTECTED_SYSTEM_ROOTS
+        .iter()
+        .any(|&root| s == root || norm_s == root)
+    {
+        return true;
+    }
+
+    let env_home = match home_override {
+        Some(h) => h.to_string(),
+        None => std::env::var("HOME").unwrap_or_default(),
+    };
+    if !env_home.is_empty() {
+        let home_path = PathBuf::from(&env_home);
+        let home_canon = std::fs::canonicalize(&home_path).unwrap_or_else(|_| home_path.clone());
+        let mut home_bases = vec![home_path, home_canon];
+        let norm_bases: Vec<PathBuf> = home_bases.iter().map(|b| canonical_data_path(b)).collect();
+        home_bases.extend(norm_bases);
+
+        for base in &home_bases {
+            for &sub in PROTECTED_HOME_SUBDIRS {
+                let protected = if sub.is_empty() {
+                    base.clone()
+                } else {
+                    base.join(sub)
+                };
+                let protected_s = normalize_path_str(&protected);
+                if s == protected_s || norm_s == protected_s {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Validate that a trash target exists and is not a protected system root or sensitive home directory.
+pub(crate) fn validate_trash_target(path: &Path) -> Result<PathBuf, String> {
+    if std::fs::symlink_metadata(path).is_err() && !path.exists() {
         return Err(format!("目标不存在: {}", path.display()));
     }
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = canonical.display().to_string();
-    // Guard against accidentally trashing system roots or home directory itself.
-    let home = std::env::var("HOME").unwrap_or_default();
-    let home_canon = if !home.is_empty() {
-        std::fs::canonicalize(&home)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| home.clone())
-    } else {
-        String::new()
-    };
-    if s == "/"
-        || s == "/System"
-        || s == "/System/Volumes/Data"
-        || s == "/Users"
-        || s == "/Applications"
-        || s == "/Library"
-        || (!home.is_empty() && (s == home || s == home_canon))
-    {
-        return Err(format!("安全保护：禁止将系统目录或主目录移到废纸篓 ({})", s));
+    if is_protected_system_or_home_path(&canonical, None) {
+        return Err(format!(
+            "安全保护：禁止将系统目录或受保护主目录移到废纸篓 ({})",
+            canonical.display()
+        ));
     }
     Ok(canonical)
+}
+
+fn normalize_for_containment(path: &Path) -> PathBuf {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    });
+    let norm = canonical_data_path(&canon);
+    if norm == Path::new("/System/Volumes/Data") {
+        PathBuf::from("/")
+    } else {
+        norm
+    }
+}
+
+/// Check whether `target` is equal to or nested inside `root`, normalizing symlinks and
+/// macOS `/System/Volumes/Data` firmlink prefixes.
+pub fn is_path_within_root(target: &Path, root: &Path) -> bool {
+    let norm_target = normalize_for_containment(target);
+    let norm_root = normalize_for_containment(root);
+    norm_target.starts_with(&norm_root)
 }
 
 /// Reveal an existing file or folder in macOS Finder.
@@ -109,10 +199,7 @@ fn parse_lsof_dev(raw: &str) -> Option<u64> {
 }
 
 #[cfg(unix)]
-fn parse_lsof_handles(
-    output: &[u8],
-    identities: &FxHashSet<(u64, u64)>,
-) -> Vec<ActiveHandle> {
+fn parse_lsof_handles(output: &[u8], identities: &FxHashSet<(u64, u64)>) -> Vec<ActiveHandle> {
     let mut handles = Vec::new();
     let mut seen: FxHashSet<(String, String, String)> = FxHashSet::default();
     let mut cur_pid = String::new();
@@ -294,7 +381,8 @@ pub fn inspect_trash_target(path: &Path) -> Result<TrashPreflight, String> {
             let mut stack: Vec<PathBuf> = vec![canonical.clone()];
 
             'walk: while let Some(dir) = stack.pop() {
-                if entries_seen >= PREFLIGHT_MAX_ENTRIES || started.elapsed() >= PREFLIGHT_WALK_TIMEOUT
+                if entries_seen >= PREFLIGHT_MAX_ENTRIES
+                    || started.elapsed() >= PREFLIGHT_WALK_TIMEOUT
                 {
                     partial_inspection = true;
                     break;

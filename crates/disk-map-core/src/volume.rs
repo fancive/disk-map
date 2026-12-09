@@ -42,12 +42,7 @@ pub fn measure_volume_with_ledger(
                         .iter()
                         .find(|c| c.volumes.iter().any(|v| v.device == dev))
                 })
-                .or_else(|| {
-                    ledger
-                        .containers
-                        .iter()
-                        .max_by_key(|c| c.capacity_bytes)
-                });
+                .or_else(|| ledger.containers.iter().max_by_key(|c| c.capacity_bytes));
 
             if let Some(main) = main_container {
                 let total_used = main.capacity_bytes.saturating_sub(main.free_bytes);
@@ -283,10 +278,7 @@ mod macos_ledger {
                         .and_then(|v| v.as_string())
                         .unwrap_or_default()
                         .to_string();
-                    let v_used = v_dict
-                        .get("CapacityInUse")
-                        .and_then(plist_u64)
-                        .unwrap_or(0);
+                    let v_used = v_dict.get("CapacityInUse").and_then(plist_u64).unwrap_or(0);
                     let has_data_role = v_dict
                         .get("Roles")
                         .and_then(|v| v.as_array())

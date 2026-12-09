@@ -147,6 +147,15 @@ export interface ScanProgress {
   current_path: string;
 }
 
+export interface ScanStartedEvent {
+  scan_id: number;
+}
+
+export interface TaggedScanEvent<T> {
+  scan_id: number;
+  payload: T;
+}
+
 export interface ViewPayload {
   root_path: string;
   current_node_id: number;

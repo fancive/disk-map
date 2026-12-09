@@ -130,70 +130,76 @@ mod imp {
         event_flags: *const FSEventStreamEventFlags,
         event_ids: *const FSEventStreamEventId,
     ) {
-        if info.is_null() {
-            return;
-        }
-        let env = unsafe { &*(info as *const CallbackEnv) };
-        let paths_ptr = event_paths as *const *const c_char;
-        let mut st = env.state.lock().unwrap();
-
-        for i in 0..num_events {
-            let flags = unsafe { *event_flags.add(i) };
-            let eid = unsafe { *event_ids.add(i) };
-            if eid != 0 && eid > st.latest_id && eid != u64::MAX {
-                st.latest_id = eid;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if info.is_null() {
+                return;
             }
-
-            if flags & K_FSEVENT_STREAM_EVENT_FLAG_HISTORY_DONE != 0 {
-                st.done = true;
-                continue;
-            }
-            if flags & K_FSEVENT_STREAM_EVENT_FLAG_EVENT_IDS_WRAPPED != 0 {
-                st.needs_full = true;
-                st.reason = Some("fsevent_ids_wrapped".to_string());
-                continue;
-            }
-            if flags & K_FSEVENT_STREAM_EVENT_FLAG_ROOT_CHANGED != 0 {
-                st.needs_full = true;
-                st.reason = Some("root_changed".to_string());
-                continue;
-            }
-            if flags
-                & (K_FSEVENT_STREAM_EVENT_FLAG_MOUNT | K_FSEVENT_STREAM_EVENT_FLAG_UNMOUNT)
-                != 0
+            if num_events > 0
+                && (event_paths.is_null() || event_flags.is_null() || event_ids.is_null())
             {
-                st.needs_full = true;
-                st.reason = Some("volume_mount_changed".to_string());
-                continue;
+                return;
+            }
+            let env = unsafe { &*(info as *const CallbackEnv) };
+            let paths_ptr = event_paths as *const *const c_char;
+            let mut st = env.state.lock().unwrap_or_else(|e| e.into_inner());
+
+            for i in 0..num_events {
+                let flags = unsafe { *event_flags.add(i) };
+                let eid = unsafe { *event_ids.add(i) };
+                if eid != 0 && eid > st.latest_id && eid != u64::MAX {
+                    st.latest_id = eid;
+                }
+
+                if flags & K_FSEVENT_STREAM_EVENT_FLAG_HISTORY_DONE != 0 {
+                    st.done = true;
+                    continue;
+                }
+                if flags & K_FSEVENT_STREAM_EVENT_FLAG_EVENT_IDS_WRAPPED != 0 {
+                    st.needs_full = true;
+                    st.reason = Some("fsevent_ids_wrapped".to_string());
+                    continue;
+                }
+                if flags & K_FSEVENT_STREAM_EVENT_FLAG_ROOT_CHANGED != 0 {
+                    st.needs_full = true;
+                    st.reason = Some("root_changed".to_string());
+                    continue;
+                }
+                if flags & (K_FSEVENT_STREAM_EVENT_FLAG_MOUNT | K_FSEVENT_STREAM_EVENT_FLAG_UNMOUNT)
+                    != 0
+                {
+                    st.needs_full = true;
+                    st.reason = Some("volume_mount_changed".to_string());
+                    continue;
+                }
+
+                let cstr_ptr = unsafe { *paths_ptr.add(i) };
+                if cstr_ptr.is_null() {
+                    continue;
+                }
+                let raw_path = unsafe { CStr::from_ptr(cstr_ptr) }
+                    .to_string_lossy()
+                    .trim_end_matches('/')
+                    .to_string();
+                let normalized = if raw_path.is_empty() {
+                    "/".to_string()
+                } else {
+                    raw_path
+                };
+                let recursive = flags
+                    & (K_FSEVENT_STREAM_EVENT_FLAG_MUST_SCAN_SUB_DIRS
+                        | K_FSEVENT_STREAM_EVENT_FLAG_USER_DROPPED
+                        | K_FSEVENT_STREAM_EVENT_FLAG_KERNEL_DROPPED)
+                    != 0;
+                st.dirty.push(DirtyPath {
+                    path: normalized,
+                    recursive,
+                });
             }
 
-            let cstr_ptr = unsafe { *paths_ptr.add(i) };
-            if cstr_ptr.is_null() {
-                continue;
+            if st.done || st.needs_full {
+                env.cvar.notify_all();
             }
-            let raw_path = unsafe { CStr::from_ptr(cstr_ptr) }
-                .to_string_lossy()
-                .trim_end_matches('/')
-                .to_string();
-            let normalized = if raw_path.is_empty() {
-                "/".to_string()
-            } else {
-                raw_path
-            };
-            let recursive = flags
-                & (K_FSEVENT_STREAM_EVENT_FLAG_MUST_SCAN_SUB_DIRS
-                    | K_FSEVENT_STREAM_EVENT_FLAG_USER_DROPPED
-                    | K_FSEVENT_STREAM_EVENT_FLAG_KERNEL_DROPPED)
-                != 0;
-            st.dirty.push(DirtyPath {
-                path: normalized,
-                recursive,
-            });
-        }
-
-        if st.done || st.needs_full {
-            env.cvar.notify_all();
-        }
+        }));
     }
 
     pub fn current_event_id() -> u64 {
@@ -310,18 +316,18 @@ mod imp {
 
             if started {
                 let deadline = Duration::from_millis(timeout_ms.max(500));
-                let mut st = env.state.lock().unwrap();
+                let st = env.state.lock().unwrap_or_else(|e| e.into_inner());
                 let res = env
                     .cvar
                     .wait_timeout_while(st, deadline, |s| !s.done && !s.needs_full)
-                    .unwrap();
-                st = res.0;
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut st = res.0;
                 if !st.done && !st.needs_full {
                     st.needs_full = true;
                     st.reason = Some("fsevents_history_timeout".to_string());
                 }
             } else {
-                let mut st = env.state.lock().unwrap();
+                let mut st = env.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.needs_full = true;
                 st.reason = Some("fsevent_stream_start_failed".to_string());
             }
@@ -334,8 +340,8 @@ mod imp {
             dispatch_release(queue);
         }
 
-        let st = env.state.lock().unwrap();
-        let latest = st.latest_id.max(current_event_id());
+        let st = env.state.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = st.latest_id.max(now_id).max(since_event_id);
         IncrementalDelta {
             latest_event_id: latest,
             needs_full_rescan: st.needs_full,

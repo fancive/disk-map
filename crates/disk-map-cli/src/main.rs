@@ -106,8 +106,7 @@ fn main() -> Result<()> {
 
             let snap = if !full && !no_cache {
                 if let Some(mut cached) = load_snapshot(&cache_dir, &root) {
-                    run_incremental_scan(&mut cached, &opts, |_| {})
-                        .map_err(anyhow::Error::msg)?;
+                    run_incremental_scan(&mut cached, &opts, |_| {}).map_err(anyhow::Error::msg)?;
                     cached
                 } else {
                     run_full_scan(&root, &opts, |_| {}).map_err(anyhow::Error::msg)?
@@ -150,8 +149,9 @@ fn main() -> Result<()> {
         }
         Commands::Refresh { target, root } => {
             let root_canon = fs::canonicalize(&root)?;
-            let mut snap = load_snapshot(&cache_dir, &root_canon)
-                .with_context(|| format!("未找到 {} 的缓存快照，请先执行 scan", root_canon.display()))?;
+            let mut snap = load_snapshot(&cache_dir, &root_canon).with_context(|| {
+                format!("未找到 {} 的缓存快照，请先执行 scan", root_canon.display())
+            })?;
             let nid = refresh_subtree(&mut snap, &target).map_err(anyhow::Error::msg)?;
             save_snapshot(&cache_dir, &snap).map_err(anyhow::Error::msg)?;
             let node = &snap.nodes[nid as usize];
@@ -222,7 +222,11 @@ fn render_text(snap: &ScanSnapshot, top: usize) -> String {
         lines.push(String::new());
         lines.push("根目录大文件:".to_string());
         for f in root.top_files.iter().take(top.min(10)) {
-            lines.push(format!("  {:>10}  {}", fmt_bytes(f.allocated_bytes), f.name));
+            lines.push(format!(
+                "  {:>10}  {}",
+                fmt_bytes(f.allocated_bytes),
+                f.name
+            ));
         }
     }
     lines.join("\n")

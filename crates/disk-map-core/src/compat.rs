@@ -138,9 +138,9 @@ pub fn export_disk_audit_compat(
         }
     }
 
-    large_dirs.sort_unstable_by(|a, b| b.allocated_bytes.cmp(&a.allocated_bytes));
+    large_dirs.sort_unstable_by_key(|a| std::cmp::Reverse(a.allocated_bytes));
     large_dirs.truncate(RANKING_LIMIT);
-    large_files.sort_unstable_by(|a, b| b.allocated_bytes.cmp(&a.allocated_bytes));
+    large_files.sort_unstable_by_key(|a| std::cmp::Reverse(a.allocated_bytes));
     large_files.truncate(RANKING_LIMIT);
 
     let complete = snapshot.errors.is_empty() && root.complete;

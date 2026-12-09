@@ -173,10 +173,7 @@ pub fn should_aggregate_dir(name: &str, direct_file_count: u32, small_file_count
 
 /// Build the normalized path -> reason exclusion map for a scan rooted at `root_path`.
 /// Never excludes `root_path` itself.
-pub fn build_exclusions(
-    include_cloud: bool,
-    root_path: &Path,
-) -> FxHashMap<PathBuf, &'static str> {
+pub fn build_exclusions(include_cloud: bool, root_path: &Path) -> FxHashMap<PathBuf, &'static str> {
     let mut map: FxHashMap<PathBuf, &'static str> = FxHashMap::default();
     let self_cache = normalize_policy_path(&default_cache_dir());
     map.insert(self_cache, "self_cache");

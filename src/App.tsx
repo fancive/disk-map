@@ -96,6 +96,7 @@ export function App() {
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [searchLoading, setSearchLoading] = useState<boolean>(false);
   const searchSeqRef = useRef<number>(0);
+  const scanSeqRef = useRef<number>(0);
   const searchWrapRef = useRef<HTMLDivElement>(null);
   const [errors, setErrors] = useState<AccessError[]>([]);
   const [scanning, setScanning] = useState<boolean>(true);
@@ -148,6 +149,7 @@ export function App() {
 
   const loadRoot = useCallback(
     async (path: string, depth: number, forceFull: boolean) => {
+      const seq = ++scanSeqRef.current;
       setScanning(true);
       setStopping(false);
       setProgress(null);
@@ -162,51 +164,91 @@ export function App() {
           includeCloudRef.current,
           summarizeSmallRef.current,
         );
+        if (scanSeqRef.current !== seq) return;
         setView(next);
         setSelectedNode(pickDefaultSelection(next));
         if (next.error_count > 0) {
-          getAccessErrors().then(setErrors).catch(() => {});
+          getAccessErrors()
+            .then((items) => {
+              if (scanSeqRef.current === seq) {
+                setErrors(items);
+              }
+            })
+            .catch(() => {});
         } else {
           setErrors([]);
         }
       } catch (err) {
-        showError(err);
+        if (scanSeqRef.current === seq) {
+          showError(err);
+        }
       } finally {
-        setScanning(false);
-        setStopping(false);
-        setProgress(null);
+        if (scanSeqRef.current === seq) {
+          setScanning(false);
+          setStopping(false);
+          setProgress(null);
+        }
       }
     },
     [pickDefaultSelection, showError],
   );
 
   useEffect(() => {
+    let disposed = false;
     let cleanup: (() => void) | undefined;
-    subscribeScanEvents({
-      onCachedView: (cached) => {
-        setView(cached);
-        setSelectedNode((prev) => prev ?? pickDefaultSelection(cached));
-      },
-      onLiveView: (live) => {
-        setView((prev) =>
-          !prev || prev.current_node_id === 0 || prev.root_path !== live.root_path ? live : prev,
-        );
-        setSelectedNode((prev) =>
-          prev
-            ? (findNodeByKey(live.tree, prev.key) ?? pickDefaultSelection(live))
-            : pickDefaultSelection(live),
-        );
-      },
-      onProgress: (p) => setProgress(p),
-    }).then((fn) => {
-      cleanup = fn;
-    });
 
-    getDefaultRoot()
-      .then((root) => loadRoot(root, 0, false))
-      .catch(showError);
+    (async () => {
+      try {
+        const unlisten = await subscribeScanEvents({
+          onCachedView: (cached) => {
+            if (disposed) return;
+            setView(cached);
+            setSelectedNode((prev) => prev ?? pickDefaultSelection(cached));
+          },
+          onLiveView: (live) => {
+            if (disposed) return;
+            setView((prev) =>
+              !prev || prev.current_node_id === 0 || prev.root_path !== live.root_path
+                ? live
+                : prev,
+            );
+            setSelectedNode((prev) =>
+              prev
+                ? (findNodeByKey(live.tree, prev.key) ?? pickDefaultSelection(live))
+                : pickDefaultSelection(live),
+            );
+          },
+          onProgress: (p) => {
+            if (disposed) return;
+            setProgress(p);
+          },
+        });
+        if (disposed) {
+          unlisten();
+          return;
+        }
+        cleanup = unlisten;
+      } catch (err) {
+        if (!disposed) {
+          showError(err);
+        }
+      }
+
+      if (disposed) return;
+      try {
+        const root = await getDefaultRoot();
+        if (!disposed) {
+          await loadRoot(root, 0, false);
+        }
+      } catch (err) {
+        if (!disposed) {
+          showError(err);
+        }
+      }
+    })();
 
     return () => {
+      disposed = true;
       cleanup?.();
     };
   }, [loadRoot, pickDefaultSelection, showError]);
@@ -267,36 +309,39 @@ export function App() {
   }, [searchOpen]);
 
   // Keyboard navigation: Escape closes open menus/modals first; Escape / Backspace goes up one directory.
+  const keyDownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keyDownHandlerRef.current = (e: KeyboardEvent) => {
+    if (pendingTrash) {
+      if (e.key === "Escape") setPendingTrash(null);
+      return;
+    }
+    if (searchOpen) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSearchOpen(false);
+      }
+      return;
+    }
+    if (crumbMenuOpen) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setCrumbMenuOpen(false);
+      }
+      return;
+    }
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if ((e.key === "Backspace" || e.key === "Escape") && view && view.breadcrumbs.length > 1) {
+      const parent = view.breadcrumbs[view.breadcrumbs.length - 2];
+      handleNavigateNode(parent.id);
+    }
+  };
+
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (pendingTrash) {
-        if (e.key === "Escape") setPendingTrash(null);
-        return;
-      }
-      if (searchOpen) {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          setSearchOpen(false);
-        }
-        return;
-      }
-      if (crumbMenuOpen) {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          setCrumbMenuOpen(false);
-        }
-        return;
-      }
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if ((e.key === "Backspace" || e.key === "Escape") && view && view.breadcrumbs.length > 1) {
-        const parent = view.breadcrumbs[view.breadcrumbs.length - 2];
-        handleNavigateNode(parent.id);
-      }
-    };
+    const onKeyDown = (e: KeyboardEvent) => keyDownHandlerRef.current(e);
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  });
+  }, []);
 
   async function handleNavigateNode(nodeId: number, depthOverride?: number) {
     const depth = depthOverride ?? maxDepth;
@@ -393,6 +438,7 @@ export function App() {
     summarizeSmall?: boolean;
   }) {
     if (!view || scanning) return;
+    const seq = ++scanSeqRef.current;
     const nextIncludeCloud = overrides?.includeCloud ?? includeCloudRef.current;
     const nextSummarizeSmall = overrides?.summarizeSmall ?? summarizeSmallRef.current;
     setScanning(true);
@@ -405,24 +451,36 @@ export function App() {
         nextIncludeCloud,
         nextSummarizeSmall,
       );
+      if (scanSeqRef.current !== seq) return;
       setView(next);
       setSelectedNode(pickDefaultSelection(next));
       if (next.error_count > 0) {
-        getAccessErrors().then(setErrors).catch(() => {});
+        getAccessErrors()
+          .then((items) => {
+            if (scanSeqRef.current === seq) {
+              setErrors(items);
+            }
+          })
+          .catch(() => {});
       } else {
         setErrors([]);
       }
     } catch (err) {
-      showError(err);
+      if (scanSeqRef.current === seq) {
+        showError(err);
+      }
     } finally {
-      setScanning(false);
-      setStopping(false);
-      setProgress(null);
+      if (scanSeqRef.current === seq) {
+        setScanning(false);
+        setStopping(false);
+        setProgress(null);
+      }
     }
   }
 
   async function handleRefreshFull() {
     if (!view || scanning) return;
+    const seq = ++scanSeqRef.current;
     setScanning(true);
     setStopping(false);
     setProgress(null);
@@ -433,19 +491,30 @@ export function App() {
         includeCloudRef.current,
         summarizeSmallRef.current,
       );
+      if (scanSeqRef.current !== seq) return;
       setView(next);
       setSelectedNode(pickDefaultSelection(next));
       if (next.error_count > 0) {
-        getAccessErrors().then(setErrors).catch(() => {});
+        getAccessErrors()
+          .then((items) => {
+            if (scanSeqRef.current === seq) {
+              setErrors(items);
+            }
+          })
+          .catch(() => {});
       } else {
         setErrors([]);
       }
     } catch (err) {
-      showError(err);
+      if (scanSeqRef.current === seq) {
+        showError(err);
+      }
     } finally {
-      setScanning(false);
-      setStopping(false);
-      setProgress(null);
+      if (scanSeqRef.current === seq) {
+        setScanning(false);
+        setStopping(false);
+        setProgress(null);
+      }
     }
   }
 
