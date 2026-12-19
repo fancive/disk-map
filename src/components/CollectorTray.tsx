@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { inspectTrashBatch } from "../api";
+import { TrashDialog } from "./TrashDialog";
+import { useTrashInspection } from "./useTrashInspection";
 import { useI18n } from "../i18n";
-import type { CollectorItem, TrashPreflight } from "../types";
+import type { CollectorItem } from "../types";
 import { formatBytes, formatCount } from "../utils/format";
 
 interface CollectorTrayProps {
@@ -22,18 +23,19 @@ export function CollectorTray({
   const { locale, messages } = useI18n();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const [preflights, setPreflights] = useState<TrashPreflight[]>([]);
-  const [preflightError, setPreflightError] = useState<string | null>(null);
-  const [recheckSeq, setRecheckSeq] = useState(0);
-  const [forceWithHandles, setForceWithHandles] = useState(false);
-
+  const paths = useMemo(
+    () => reviewOpen ? items.map((item) => item.path) : null,
+    [reviewOpen, items],
+  );
+  const {
+    reports, checking, incomplete, error, hasActiveHandles, confirmDisabled,
+    forceWithHandles, setForceWithHandles, recheck,
+  } = useTrashInspection(paths, busy);
+  const preflightError = incomplete ? error || messages.collector.incompletePreflight : null;
   const totalBytes = useMemo(
     () => items.reduce((sum, item) => sum + item.allocatedBytes, 0),
     [items],
   );
-
-  const pathsKey = useMemo(() => items.map((i) => i.path).join("\n"), [items]);
 
   useEffect(() => {
     if (items.length === 0) {
@@ -42,55 +44,7 @@ export function CollectorTray({
     }
   }, [items.length]);
 
-  useEffect(() => {
-    if (!reviewOpen || items.length === 0) return;
-    let cancelled = false;
-    setChecking(true);
-    setPreflightError(null);
-    setForceWithHandles(false);
-
-    const paths = items.map((item) => item.path);
-    inspectTrashBatch(paths)
-      .then((results) => {
-        if (!cancelled) {
-          setPreflights(results);
-          setChecking(false);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          const text =
-            typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
-          setPreflightError(text);
-          setChecking(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [reviewOpen, pathsKey, recheckSeq, items.length]);
-
-  useEffect(() => {
-    if (!reviewOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) {
-        e.preventDefault();
-        e.stopPropagation();
-        setReviewOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [reviewOpen, busy]);
-
   if (items.length === 0) return null;
-
-  const preflightByPath = new Map(preflights.map((p) => [p.path, p]));
-  const totalHandles = preflights.reduce((sum, p) => sum + p.active_handles.length, 0);
-  const hasActiveHandles = totalHandles > 0;
-  const confirmDisabled =
-    busy || checking || Boolean(preflightError) || (hasActiveHandles && !forceWithHandles);
 
   async function handleConfirm() {
     const ok = await onConfirmBatchTrash(items);
@@ -182,11 +136,10 @@ export function CollectorTray({
       </section>
 
       {reviewOpen && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="batch-trash-modal-title"
+        <TrashDialog
+          titleId="batch-trash-modal-title"
+          busy={busy}
+          onCancel={() => setReviewOpen(false)}
         >
           <div className="modal-sheet modal-sheet-wide">
             <h3 id="batch-trash-modal-title">{messages.collector.modalTitle}</h3>
@@ -203,7 +156,7 @@ export function CollectorTray({
               <button
                 type="button"
                 className="btn-recheck"
-                onClick={() => setRecheckSeq((s) => s + 1)}
+                onClick={recheck}
                 disabled={busy || checking}
               >
                 {messages.collector.recheck}
@@ -224,8 +177,8 @@ export function CollectorTray({
             ) : (
               <>
                 <div className="batch-preflight-list">
-                  {items.map((item) => {
-                    const pf = preflightByPath.get(item.path);
+                  {items.map((item, index) => {
+                    const pf = reports[index];
                     const purpose = pf?.purpose ?? item.purpose;
                     const handles = pf?.active_handles ?? [];
                     const hasHardlinks = Boolean(pf && pf.hardlinked_files > 0);
@@ -264,6 +217,12 @@ export function CollectorTray({
                           </div>
                         )}
 
+                        {pf && !pf.lsof_checked && (
+                          <div className="modal-preflight-note">{messages.trashModal.lsofSkipped}</div>
+                        )}
+                        {pf?.partial_inspection && (
+                          <div className="modal-preflight-note">{messages.trashModal.partialInspection}</div>
+                        )}
                         {handles.length > 0 && (
                           <div className="batch-preflight-handles">
                             <ul className="modal-handle-list">
@@ -338,7 +297,7 @@ export function CollectorTray({
               </button>
             </div>
           </div>
-        </div>
+        </TrashDialog>
       )}
     </>
   );

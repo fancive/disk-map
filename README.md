@@ -25,6 +25,21 @@
 - **Safe by default.** Supports Reveal in Finder and recoverable Move to Trash with confirmation and system-path guards. Never deletes permanently, and lists permission-blocked paths transparently.
 - **Shared CLI engine.** Ships a standalone `disk-map` binary backed by the same incremental cache for scripts and coding agents.
 
+## Find large items
+
+Press **⌘K** in the desktop app. Try `cache >=500M <2G` to find matching paths using at least 500 MB and less than 2 GB. Use `>`, `>=`, `<` or `<=` with decimal K, M, G or T units. A bare number after an operator means bytes. Leave out the path words to search by size alone.
+
+The CLI accepts inclusive bounds in allocated bytes. Use an empty query for a size-only search.
+
+```bash
+disk-map search "cache" . --min-bytes 500000000 --max-bytes 1999999999
+disk-map search "" . --min-bytes 1000000000 --limit 10 --format json
+```
+
+Both tools search scanned directories and up to 12 of the largest files per directory. Expand a summarized folder in the app to search inside it. Matches are ranked by allocated size after filtering. The app shows up to 30 matches and the CLI accepts up to 200.
+
+Use **Inaccessible** to distinguish unreadable paths from intentionally skipped items. The [Mac App Store edition](store/README.md) is a separate read-only folder browser that measures logical file sizes.
+
 ## Benchmark
 
 Measured on Apple M5 (10 cores) over **40,458 directories / 269,239 files (18.64 GB)**, 5 interleaved warm runs including process startup (all methods matched 18.64 GB with 0 errors; reproduce via `python3 scripts/bench_scan.py <dir>`):

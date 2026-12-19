@@ -93,7 +93,7 @@ export const zhCN: Messages = {
     colorModePurpose: "用途分类",
     colorModeAge: "时间热度",
     colorModeGrowth: "增长高亮",
-    searchPlaceholder: "搜索路径（支持 >500M）...",
+    searchPlaceholder: "搜索路径或输入 >500M <2G",
     searchAria: "搜索已扫描路径",
     searchResultsAria: "搜索结果",
     searchLoading: "搜索中...",
@@ -290,6 +290,7 @@ export const zhCN: Messages = {
     forceWithHandlesLabel:
       "我了解上述进程仍占用文件，仍要将这些项目移到废纸篓（仅在相关进程关闭且清倒废纸篓后才会释放物理磁盘空间）。",
     preflightFailed: "批量安全预检失败：",
+    incompletePreflight: "部分项目缺少对应的预检结果，请核对清单后重试。",
     confirmBatch: (count: string) => `将这 ${count} 项移到废纸篓`,
     moving: "正在移入废纸篓...",
   },
@@ -371,6 +372,11 @@ export const zhCN: Messages = {
     rescanAfterGranting: "授权后重新扫描",
     includeCloudButton: "开启桌面与云盘扫描",
     searchPlaceholder: "筛选无法访问或默认跳过的路径...",
+    loading: "正在读取访问记录…",
+    retry: "重试",
+    allStatuses: "全部状态",
+    previousPage: "上一页",
+    nextPage: "下一页",
     shownCount: (shown: string, total: string) => `显示 ${shown} / ${total} 条`,
     columns: {
       path: "路径",

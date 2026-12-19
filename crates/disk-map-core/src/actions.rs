@@ -113,10 +113,15 @@ pub(crate) fn is_protected_system_or_home_path(
 
 /// Validate that a trash target exists and is not a protected system root or sensitive home directory.
 pub(crate) fn validate_trash_target(path: &Path) -> Result<PathBuf, String> {
-    if std::fs::symlink_metadata(path).is_err() && !path.exists() {
-        return Err(format!("目标不存在: {}", path.display()));
+    // Strip trailing separators before lstat so a directory link cannot be followed.
+    let path = path.components().as_path();
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("无法访问目标 {}: {}", path.display(), e))?;
+    if meta.is_symlink() {
+        return Err(format!("拒绝操作符号链接: {}", path.display()));
     }
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| format!("无法解析目标 {}: {}", path.display(), e))?;
     if is_protected_system_or_home_path(&canonical, None) {
         return Err(format!(
             "安全保护：禁止将系统目录或受保护主目录移到废纸篓 ({})",
@@ -124,6 +129,26 @@ pub(crate) fn validate_trash_target(path: &Path) -> Result<PathBuf, String> {
         ));
     }
     Ok(canonical)
+}
+
+// Check the same resolved path we will inspect or pass to the Trash API.
+fn validate_scoped_target(path: &Path, root: &Path) -> Result<PathBuf, String> {
+    let target = validate_trash_target(path)?;
+    let root = std::fs::canonicalize(root)
+        .map_err(|e| format!("无法解析扫描根目录 {}: {}", root.display(), e))?;
+    let normalized = canonical_data_path(&target);
+    let scope = if root == Path::new("/System/Volumes/Data") {
+        PathBuf::from("/")
+    } else {
+        canonical_data_path(&root)
+    };
+    if normalized == scope || !normalized.starts_with(scope) {
+        return Err(format!(
+            "拒绝操作扫描根目录或其外部路径: {}",
+            path.display()
+        ));
+    }
+    Ok(target)
 }
 
 fn normalize_for_containment(path: &Path) -> PathBuf {
@@ -339,8 +364,12 @@ fn measure_dir_bytes_bounded(root: &Path, timeout: Duration, max_entries: usize)
 
 /// Move a file or directory to the macOS Trash (recoverable, never permanent rm -rf).
 pub fn move_to_trash(path: &Path) -> Result<(), String> {
-    let canonical = validate_trash_target(path)?;
-    trash::delete(&canonical).map_err(|e| format!("移到废纸篓失败: {}", e))
+    trash::delete(validate_trash_target(path)?).map_err(|e| format!("移到废纸篓失败: {}", e))
+}
+
+/// Move only strict descendants of the active scan root to Trash.
+pub fn move_to_trash_in_root(path: &Path, root: &Path) -> Result<(), String> {
+    trash::delete(validate_scoped_target(path, root)?).map_err(|e| format!("移到废纸篓失败: {}", e))
 }
 
 #[cfg(unix)]
@@ -1151,7 +1180,18 @@ fn walk_preflight_dir_unix(
 /// counts files, allocated/logical bytes, hardlinks, sparse files, purpose classification,
 /// and active open file handles via `lsof`.
 pub fn inspect_trash_target(path: &Path) -> Result<TrashPreflight, String> {
-    let canonical = validate_trash_target(path)?;
+    inspect_validated_target(validate_trash_target(path)?)
+}
+
+/// Inspect a staged item using the same scope as the subsequent Trash operation.
+pub fn inspect_trash_target_in_root(path: &Path, root: &Path) -> Result<TrashPreflight, String> {
+    let mut report = inspect_validated_target(validate_scoped_target(path, root)?)?;
+    // The desktop queue is keyed by the original path, including Data volume aliases.
+    report.path = path.display().to_string();
+    Ok(report)
+}
+
+fn inspect_validated_target(canonical: PathBuf) -> Result<TrashPreflight, String> {
     let root_meta =
         std::fs::symlink_metadata(&canonical).map_err(|e| format!("无法读取目标信息: {}", e))?;
 
@@ -1291,6 +1331,47 @@ mod tests {
         let mut f = File::create(path).unwrap();
         f.write_all(&vec![0x5Au8; size]).unwrap();
         f.sync_all().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_scope_rejects_leaf_links_and_parent_links_outside_root() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        let sibling = tmp.path().join("root2");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let file = root.join("file");
+        let outside = sibling.join("file");
+        fs::write(&file, b"inside").unwrap();
+        fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        symlink(&sibling, root.join("other")).unwrap();
+        symlink(&file, root.join("local")).unwrap();
+        symlink(root.join("missing"), root.join("broken")).unwrap();
+
+        assert_eq!(
+            validate_scoped_target(&file, &root).unwrap(),
+            fs::canonicalize(&file).unwrap()
+        );
+        assert!(validate_scoped_target(&file, &root.join("missing")).is_err());
+        for relative in [
+            "",
+            "link",
+            "local",
+            "broken",
+            "other/",
+            "other/file",
+            "../root2/file",
+        ] {
+            let path = root.join(relative);
+            assert!(validate_scoped_target(&path, &root).is_err(), "{relative}");
+            assert!(inspect_trash_target_in_root(&path, &root).is_err());
+        }
+        assert!(validate_trash_target(&root.join("other/")).is_err());
+        assert!(inspect_trash_target(&root.join("link")).is_err());
     }
 
     #[test]

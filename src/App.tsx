@@ -3,7 +3,6 @@ import {
   cancelScan,
   expandDirectory,
   exportOfflineHtml,
-  getAccessErrors,
   getDefaultRoot,
   getNodeCulprits,
   getView,
@@ -40,7 +39,6 @@ import { VolumeSummary } from "./components/VolumeSummary";
 import { localizeNodeName, useI18n } from "./i18n";
 import { useTheme } from "./theme";
 import type {
-  AccessError,
   CollectorItem,
   DeepCulprit,
   DiffEntry,
@@ -56,6 +54,7 @@ import type {
   ViewPayload,
 } from "./types";
 import { formatBytes, formatCount } from "./utils/format";
+import { parseSearchQuery } from "./utils/search";
 import { classifyPathPurpose } from "./utils/purpose";
 
 type ActiveTab = "map" | "details" | "insights" | "growth" | "errors";
@@ -153,37 +152,6 @@ function isPathDescendantOf(childPath: string, parentPath: string): boolean {
   return c.startsWith(`${p}/`);
 }
 
-function parseSearchQuery(raw: string): { backendQuery: string; minBytes: number | null } {
-  const tokens = raw.trim().split(/\s+/).filter(Boolean);
-  let minBytes: number | null = null;
-  const remaining: string[] = [];
-  const sizeRe = /^>=?(\d+(?:\.\d+)?)([kmgt]?b?)$/i;
-
-  for (const token of tokens) {
-    const match = token.match(sizeRe);
-    if (match) {
-      const num = Number.parseFloat(match[1]);
-      const unit = match[2].toLowerCase();
-      if (Number.isFinite(num) && num >= 0) {
-        let mult = 1;
-        if (unit === "k" || unit === "kb") mult = 1_000;
-        else if (unit === "m" || unit === "mb") mult = 1_000_000;
-        else if (unit === "g" || unit === "gb") mult = 1_000_000_000;
-        else if (unit === "t" || unit === "tb") mult = 1_000_000_000_000;
-        const threshold = Math.round(num * mult);
-        minBytes = minBytes === null ? threshold : Math.max(minBytes, threshold);
-        continue;
-      }
-    }
-    remaining.push(token);
-  }
-
-  return {
-    backendQuery: remaining.join(" "),
-    minBytes,
-  };
-}
-
 export function App() {
   const { locale, messages } = useI18n();
   const { themePreference, setThemePreference, resolvedTheme } = useTheme();
@@ -212,12 +180,10 @@ export function App() {
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [searchLoading, setSearchLoading] = useState<boolean>(false);
   const [activeSearchIndex, setActiveSearchIndex] = useState<number>(0);
-  const searchSeqRef = useRef<number>(0);
   const scanSeqRef = useRef<number>(0);
   const searchWrapRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  const [errors, setErrors] = useState<AccessError[]>([]);
   const [scanning, setScanning] = useState<boolean>(true);
   const [stopping, setStopping] = useState<boolean>(false);
   const [refreshingDir, setRefreshingDir] = useState<boolean>(false);
@@ -372,17 +338,6 @@ export function App() {
         setHistoryIndex(0);
         setScanVersion((v) => v + 1);
         recordRecentRoot(next.root_path);
-        if (next.error_count > 0) {
-          getAccessErrors()
-            .then((items) => {
-              if (scanSeqRef.current === seq) {
-                setErrors(items);
-              }
-            })
-            .catch(() => {});
-        } else {
-          setErrors([]);
-        }
       } catch (err) {
         if (scanSeqRef.current === seq) {
           showError(err);
@@ -470,7 +425,7 @@ export function App() {
         if (!disposed) setDragHover(active);
       },
       onDrop: (paths) => {
-        if (disposed || paths.length === 0) return;
+        if (disposed || paths.length === 0 || document.querySelector('[role="dialog"]')) return;
         loadRoot(paths[0], maxDepthRef.current, false);
       },
     })
@@ -497,56 +452,43 @@ export function App() {
     return () => document.removeEventListener("mousedown", onMouseDown);
   }, [crumbMenuOpen]);
 
-  // Search with size filter token parsing (>500M, >1G, etc.)
+  // Node IDs may change when the snapshot is rebuilt. Discard obsolete requests.
   useEffect(() => {
-    const trimmed = searchQuery.trim();
-    if (!trimmed) {
-      searchSeqRef.current += 1;
-      setSearchResults([]);
+    setSearchResults([]);
+    setActiveSearchIndex(0);
+    if (!searchOpen || !searchQuery.trim()) {
       setSearchLoading(false);
-      setSearchOpen(false);
-      setActiveSearchIndex(0);
       return;
     }
-
-    const { backendQuery, minBytes } = parseSearchQuery(trimmed);
-    const effectiveQuery = backendQuery || (minBytes !== null ? "/" : "");
-    if (!effectiveQuery) {
-      searchSeqRef.current += 1;
-      setSearchResults([]);
+    const { query, minBytes, maxBytes } = parseSearchQuery(searchQuery);
+    if (maxBytes !== undefined && maxBytes < (minBytes ?? 0)) {
       setSearchLoading(false);
-      setSearchOpen(false);
       return;
     }
-
-    const seq = ++searchSeqRef.current;
     setSearchLoading(true);
-    setSearchOpen(true);
-
-    const timer = window.setTimeout(() => {
-      searchNodes(effectiveQuery, minBytes !== null ? 80 : 30)
-        .then((items) => {
-          if (searchSeqRef.current === seq) {
-            const filtered =
-              minBytes !== null
-                ? items.filter((item) => item.allocated_bytes >= minBytes).slice(0, 30)
-                : items;
-            setSearchResults(filtered);
-            setActiveSearchIndex(0);
-            setSearchLoading(false);
-          }
-        })
-        .catch(() => {
-          if (searchSeqRef.current === seq) {
-            setSearchResults([]);
-            setActiveSearchIndex(0);
-            setSearchLoading(false);
-          }
-        });
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const results = await searchNodes(query, 30, minBytes, maxBytes);
+        if (!cancelled) setSearchResults(results);
+      } catch (err) {
+        if (!cancelled) showError(err);
+      } finally {
+        if (!cancelled) setSearchLoading(false);
+      }
     }, 160);
 
-    return () => window.clearTimeout(timer);
-  }, [searchQuery]);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery, searchOpen, scanVersion, showError]);
+
+  useEffect(() => {
+    if (searchOpen && searchResults[activeSearchIndex]) {
+      document.getElementById(`search-option-${activeSearchIndex}`)?.scrollIntoView({ block: "nearest" });
+    }
+  }, [activeSearchIndex, searchOpen, searchResults]);
 
   useEffect(() => {
     if (!searchOpen) return;
@@ -760,17 +702,6 @@ export function App() {
       setView(next);
       setSelectedNode(pickDefaultSelection(next));
       setScanVersion((v) => v + 1);
-      if (next.error_count > 0) {
-        getAccessErrors()
-          .then((items) => {
-            if (scanSeqRef.current === seq) {
-              setErrors(items);
-            }
-          })
-          .catch(() => {});
-      } else {
-        setErrors([]);
-      }
     } catch (err) {
       if (scanSeqRef.current === seq) {
         showError(err);
@@ -801,17 +732,6 @@ export function App() {
       setView(next);
       setSelectedNode(pickDefaultSelection(next));
       setScanVersion((v) => v + 1);
-      if (next.error_count > 0) {
-        getAccessErrors()
-          .then((items) => {
-            if (scanSeqRef.current === seq) {
-              setErrors(items);
-            }
-          })
-          .catch(() => {});
-      } else {
-        setErrors([]);
-      }
     } catch (err) {
       if (scanSeqRef.current === seq) {
         showError(err);
@@ -855,6 +775,7 @@ export function App() {
     try {
       const next = await expandDirectory(nodeId, maxDepth, view.current_node_id);
       setView(next);
+      setScanVersion((v) => v + 1);
       const updated = findNodeByKey(next.tree, `dir:${nodeId}`);
       setSelectedNode(updated ?? pickDefaultSelection(next));
     } catch (err) {
@@ -911,18 +832,12 @@ export function App() {
     }
   }
 
-  async function handleOpenErrorsTab() {
+  function handleOpenErrorsTab() {
     setActiveTab("errors");
-    try {
-      const list = await getAccessErrors();
-      setErrors(list);
-    } catch (err) {
-      showError(err);
-    }
   }
 
   async function handleConfirmTrash() {
-    if (!pendingTrash || !view) return;
+    if (!pendingTrash || !view || trashing) return;
     setTrashing(true);
     const trashedBytes = pendingTrash.allocatedBytes;
     const trashedPath = pendingTrash.path;
@@ -948,7 +863,7 @@ export function App() {
   }
 
   async function handleConfirmBatchTrash(items: CollectorItem[]): Promise<boolean> {
-    if (!view || items.length === 0) return false;
+    if (!view || items.length === 0 || batchTrashing) return false;
     setBatchTrashing(true);
     try {
       const res = await trashPathsBatch(
@@ -1030,6 +945,7 @@ export function App() {
   // Native macOS menu events
   const menuActionHandlerRef = useRef<(action: MenuAction) => void>(() => {});
   menuActionHandlerRef.current = (action: MenuAction) => {
+    if (document.querySelector('[role="dialog"]')) return;
     switch (action) {
       case "menu-open-folder":
         handlePickFolder();
@@ -1073,10 +989,7 @@ export function App() {
   // Global macOS keyboard shortcuts
   const keyDownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
   keyDownHandlerRef.current = (e: KeyboardEvent) => {
-    if (pendingTrash) {
-      if (e.key === "Escape") setPendingTrash(null);
-      return;
-    }
+    if (e.isComposing) return;
     if (document.querySelector('[role="dialog"]')) {
       return;
     }
@@ -1593,15 +1506,35 @@ export function App() {
                       type="search"
                       className="global-search-input"
                       placeholder={messages.toolbar.searchPlaceholder}
+                      role="combobox"
+                      aria-expanded={searchOpen}
+                      aria-autocomplete="list"
+                      aria-controls={searchOpen ? "search-results" : undefined}
+                      aria-activedescendant={
+                        searchOpen && searchResults[activeSearchIndex] ? `search-option-${activeSearchIndex}` : undefined
+                      }
                       aria-label={messages.toolbar.searchAria}
                       value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
+                      onChange={(e) => {
+                        setSearchQuery(e.target.value);
+                        setSearchOpen(Boolean(e.target.value.trim()));
+                      }}
                       onFocus={() => {
                         if (searchQuery.trim().length > 0) {
                           setSearchOpen(true);
                         }
                       }}
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing) return;
+                        if (e.key === "Tab") {
+                          setSearchOpen(false);
+                          return;
+                        }
+                        if (!searchOpen && e.key === "ArrowDown" && searchQuery.trim()) {
+                          e.preventDefault();
+                          setSearchOpen(true);
+                          return;
+                        }
                         if (e.key === "Escape") {
                           e.preventDefault();
                           e.stopPropagation();
@@ -1609,7 +1542,7 @@ export function App() {
                           e.currentTarget.blur();
                           return;
                         }
-                        if (!searchOpen || searchResults.length === 0) return;
+                        if (!searchOpen || searchLoading || searchResults.length === 0) return;
                         if (e.key === "ArrowDown") {
                           e.preventDefault();
                           setActiveSearchIndex((idx) => (idx + 1) % searchResults.length);
@@ -1631,7 +1564,9 @@ export function App() {
                     {searchOpen && (
                       <div
                         className="search-dropdown"
+                        id="search-results"
                         role="listbox"
+                        aria-busy={searchLoading}
                         aria-label={messages.toolbar.searchResultsAria}
                       >
                         <div className="search-dropdown-list">
@@ -1659,6 +1594,9 @@ export function App() {
                                   key={item.key}
                                   type="button"
                                   role="option"
+                                  id={`search-option-${idx}`}
+                                  tabIndex={-1}
+                                  onMouseDown={(e) => e.preventDefault()}
                                   aria-selected={isActive}
                                   className={`search-result-item${isActive ? " is-active" : ""}`}
                                   title={item.path}
@@ -1932,7 +1870,9 @@ export function App() {
 
           {activeTab === "errors" && (
             <AccessErrorsView
-              errors={errors}
+              key={view.root_path}
+              errorCount={view.error_count}
+              scanVersion={scanVersion}
               excludedPaths={view.excluded_paths ?? []}
               includeCloud={includeCloud}
               scanning={scanning}

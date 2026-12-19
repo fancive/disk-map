@@ -1718,7 +1718,17 @@ input {
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
+.errors-search-row .search-input {
+  min-width: 0;
+}
+
+.errors-search-row select {
+  width: auto;
+}
+
 .errors-count-hint {
+  margin-left: auto;
+  white-space: nowrap;
   font-size: var(--text-sm);
   color: var(--ink-secondary);
   font-variant-numeric: tabular-nums;
@@ -1820,6 +1830,8 @@ input {
 }
 
 .modal-sheet {
+  max-height: 90vh;
+  overflow-y: auto;
   width: min(460px, 92vw);
   padding: 22px 24px;
   border-radius: 12px;

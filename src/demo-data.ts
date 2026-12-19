@@ -908,18 +908,27 @@ function pruneDemoTree(
   };
 }
 
-export function demoSearchNodes(query: string, limit = 50): SearchResult[] {
+export function demoSearchNodes(
+  query: string,
+  limit = 50,
+  minBytes?: number,
+  maxBytes?: number,
+): SearchResult[] {
   const tokens = query
     .trim()
     .toLowerCase()
     .split(/\s+/)
     .filter(Boolean);
-  if (tokens.length === 0) return [];
+  if (!tokens.length && minBytes === undefined && maxBytes === undefined) return [];
 
   const matches: SearchResult[] = [];
 
   function walk(node: TreemapNodeView, parentNodeId: number) {
-    if (node.kind !== "summary") {
+    if (
+      node.kind !== "summary" &&
+      node.allocated_bytes >= (minBytes ?? 0) &&
+      node.allocated_bytes <= (maxBytes ?? Infinity)
+    ) {
       const haystack = `${node.path} ${node.name}`.toLowerCase();
       if (tokens.every((token) => haystack.includes(token))) {
         matches.push({

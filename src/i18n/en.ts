@@ -91,7 +91,7 @@ export const en = {
     colorModePurpose: "Purpose",
     colorModeAge: "Age",
     colorModeGrowth: "Growth",
-    searchPlaceholder: "Search paths (e.g. >500M)...",
+    searchPlaceholder: "Search paths or >500M <2G",
     searchAria: "Search scanned paths",
     searchResultsAria: "Search results",
     searchLoading: "Searching...",
@@ -290,6 +290,7 @@ export const en = {
     forceWithHandlesLabel:
       "I understand active processes still have files open and want to move these items to Trash anyway. Physical space is only freed after those processes close and Trash is emptied.",
     preflightFailed: "Unable to complete preflight inspection:",
+    incompletePreflight: "Some items could not be matched to an inspection. Review the queue and try again.",
     confirmBatch: (count: string, raw: number) =>
       `Move ${count} ${raw === 1 ? "Item" : "Items"} to Trash`,
     moving: "Moving to Trash...",
@@ -375,6 +376,11 @@ export const en = {
     rescanAfterGranting: "Rescan after granting",
     includeCloudButton: "Include Desktop & Cloud",
     searchPlaceholder: "Filter inaccessible and skipped paths...",
+    loading: "Loading access records…",
+    retry: "Retry",
+    allStatuses: "All statuses",
+    previousPage: "Previous",
+    nextPage: "Next",
     shownCount: (shown: string, total: string) => `Showing ${shown} of ${total}`,
     columns: {
       path: "Path",

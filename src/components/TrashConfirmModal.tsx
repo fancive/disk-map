@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
-import { inspectTrashTarget } from "../api";
+import { useMemo } from "react";
+import { TrashDialog } from "./TrashDialog";
+import { useTrashInspection } from "./useTrashInspection";
 import { useI18n } from "../i18n";
-import type { TrashPreflight } from "../types";
 import { formatBytes, formatCount } from "../utils/format";
 
 interface TrashConfirmModalProps {
@@ -22,56 +22,21 @@ export function TrashConfirmModal({
   onConfirm,
 }: TrashConfirmModalProps) {
   const { locale, messages } = useI18n();
-  const [checking, setChecking] = useState(true);
-  const [preflight, setPreflight] = useState<TrashPreflight | null>(null);
-  const [preflightError, setPreflightError] = useState<string | null>(null);
-  const [recheckSeq, setRecheckSeq] = useState(0);
-  const [forceWithHandles, setForceWithHandles] = useState(false);
-
-  useEffect(() => {
-    let cancelled = false;
-    setChecking(true);
-    setPreflight(null);
-    setPreflightError(null);
-    setForceWithHandles(false);
-
-    inspectTrashTarget(path)
-      .then((result) => {
-        if (!cancelled) {
-          setPreflight(result);
-          setChecking(false);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          const text =
-            typeof err === "string" ? err : err instanceof Error ? err.message : String(err);
-          setPreflightError(text);
-          setChecking(false);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [path, recheckSeq]);
-
+  const paths = useMemo(() => [path], [path]);
+  const {
+    reports, checking, incomplete, error, hasActiveHandles, confirmDisabled,
+    forceWithHandles, setForceWithHandles, recheck,
+  } = useTrashInspection(paths, busy);
+  const preflightError = incomplete ? error || messages.collector.incompletePreflight : null;
+  const preflight = reports[0];
   const activeHandles = preflight?.active_handles ?? [];
-  const hasActiveHandles = activeHandles.length > 0;
   const visibleHandles = activeHandles.slice(0, 5);
   const extraHandleCount = Math.max(0, activeHandles.length - visibleHandles.length);
   const hasHardlinks = Boolean(preflight && preflight.hardlinked_files > 0);
   const hasSparse = Boolean(preflight && preflight.sparse_files > 0);
-  const confirmDisabled =
-    busy || checking || Boolean(preflightError) || (hasActiveHandles && !forceWithHandles);
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="trash-modal-title"
-    >
+    <TrashDialog titleId="trash-modal-title" busy={busy} onCancel={onCancel}>
       <div className="modal-sheet">
         <h3 id="trash-modal-title">{messages.trashModal.title}</h3>
         <p className="modal-desc">{messages.trashModal.desc}</p>
@@ -92,6 +57,9 @@ export function TrashConfirmModal({
                 {messages.trashModal.preflightFailed}
               </div>
               <div className="modal-preflight-warning-detail">{preflightError}</div>
+              <button type="button" className="btn-recheck" onClick={recheck} disabled={busy}>
+                {messages.trashModal.recheck}
+              </button>
             </div>
           ) : preflight ? (
             <>
@@ -131,7 +99,7 @@ export function TrashConfirmModal({
                     <button
                       type="button"
                       className="btn-recheck"
-                      onClick={() => setRecheckSeq((seq) => seq + 1)}
+                      onClick={recheck}
                       disabled={busy || checking}
                     >
                       {messages.trashModal.recheck}
@@ -198,7 +166,7 @@ export function TrashConfirmModal({
           </button>
         </div>
       </div>
-    </div>
+    </TrashDialog>
   );
 }
 

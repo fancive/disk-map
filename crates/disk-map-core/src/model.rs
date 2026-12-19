@@ -1537,25 +1537,32 @@ impl ScanSnapshot {
     }
 
     pub fn search_nodes(&self, query: &str, limit: usize) -> Vec<SearchResult> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
+        self.search_nodes_by_size(query, limit, None, None)
+    }
+
+    /// Apply inclusive allocated-byte bounds before ranking matches. A size-only
+    /// query is valid, but an empty search without bounds still returns nothing.
+    pub fn search_nodes_by_size(
+        &self,
+        query: &str,
+        limit: usize,
+        min_bytes: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> Vec<SearchResult> {
+        let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        if limit == 0 || (tokens.is_empty() && min_bytes.is_none() && max_bytes.is_none()) {
             return Vec::new();
         }
-        let tokens: Vec<String> = trimmed
-            .split_whitespace()
-            .map(|t| t.to_lowercase())
-            .collect();
-        if tokens.is_empty() {
-            return Vec::new();
-        }
+        let lower = min_bytes.unwrap_or(0);
+        let sizes = lower..=max_bytes.unwrap_or(u64::MAX);
         let Some(root_node) = self.nodes.first() else {
             return Vec::new();
         };
-        if !root_node.alive {
+        if !root_node.alive || sizes.is_empty() || root_node.total_allocated_bytes < lower {
             return Vec::new();
         }
 
-        let max_results = limit.clamp(1, 200);
+        let max_results = limit.min(200);
 
         struct WorstFirstSearchResult(SearchResult);
 
@@ -1637,7 +1644,8 @@ impl ScanSnapshot {
                           path_buf: &mut String,
                           lower_buf: &mut String,
                           heap: &mut BinaryHeap<WorstFirstSearchResult>| {
-            if would_enter_heap(heap, max_results, node.total_allocated_bytes, path_buf)
+            if sizes.contains(&node.total_allocated_bytes)
+                && would_enter_heap(heap, max_results, node.total_allocated_bytes, path_buf)
                 && tokens.iter().all(|tok| lower_buf.contains(tok.as_str()))
             {
                 push_bounded(
@@ -1661,6 +1669,9 @@ impl ScanSnapshot {
             let is_root_slash = path_buf == "/";
 
             for f in &node.top_files {
+                if !sizes.contains(&f.allocated_bytes) {
+                    continue;
+                }
                 if heap.len() == max_results {
                     if let Some(worst) = heap.peek() {
                         if f.allocated_bytes < worst.0.allocated_bytes {
@@ -1673,7 +1684,9 @@ impl ScanSnapshot {
                     lower_buf.push('/');
                 }
                 path_buf.push_str(&f.name);
-                push_lowercase(lower_buf, &f.name);
+                if !tokens.is_empty() {
+                    push_lowercase(lower_buf, &f.name);
+                }
 
                 if would_enter_heap(heap, max_results, f.allocated_bytes, path_buf)
                     && tokens.iter().all(|tok| lower_buf.contains(tok.as_str()))
@@ -1744,14 +1757,16 @@ impl ScanSnapshot {
             if !child.alive {
                 continue;
             }
-            if heap.len() == max_results {
-                if let Some(worst) = heap.peek() {
-                    if child.total_allocated_bytes < worst.0.allocated_bytes {
-                        // `node.children` is sorted descending by `total_allocated_bytes`.
-                        frame.next_child = node.children.len();
-                        continue;
-                    }
-                }
+            // Children are largest first. Only a lower bound can exclude a
+            // whole subtree: an oversized folder may still contain small files.
+            if child.total_allocated_bytes < lower
+                || (heap.len() == max_results
+                    && heap
+                        .peek()
+                        .is_some_and(|worst| child.total_allocated_bytes < worst.0.allocated_bytes))
+            {
+                frame.next_child = node.children.len();
+                continue;
             }
 
             let saved_path_len = path_buf.len();
@@ -1761,7 +1776,9 @@ impl ScanSnapshot {
                 lower_buf.push('/');
             }
             path_buf.push_str(&child.name);
-            push_lowercase(&mut lower_buf, &child.name);
+            if !tokens.is_empty() {
+                push_lowercase(&mut lower_buf, &child.name);
+            }
 
             visit_node(cid, child, &mut path_buf, &mut lower_buf, &mut heap);
 

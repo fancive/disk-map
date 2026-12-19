@@ -11,9 +11,34 @@ struct Entry: Identifiable {
     var name: String { url.lastPathComponent }
     var folder: Bool { children != nil }
 
+    // On refresh use only entries from the new tree, stopping at the closest
+    // surviving folder if a descendant was removed or replaced by a file.
+    func restoringPath(_ previous: [URL]) -> [Entry] {
+        var restored = [self]
+        guard previous.first == url else { return restored }
+        var current = self
+        for next in previous.dropFirst() {
+            guard let child = current.children?.first(where: { $0.folder && $0.url == next }) else { break }
+            restored.append(child)
+            current = child
+        }
+        return restored
+    }
+
+    private static let keys: [URLResourceKey] = [
+        .isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey
+    ]
+    private static let requestedKeys = Set(keys)
+
     static func scan(_ url: URL, depth: Int = 0) throws -> Entry {
         try Task.checkCancellation()
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]
+        if depth == 0 {
+            // Recheck the root on every scan, even when reusing a previously chosen URL.
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+                throw CocoaError(.fileReadInvalidFileName, userInfo: [NSFilePathErrorKey: url.path])
+            }
+        }
         guard depth < 256 else { throw CocoaError(.fileReadUnknown) }
         let urls = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: keys)
         var bytes: Int64 = 0
@@ -22,7 +47,7 @@ struct Entry: Identifiable {
         for child in urls {
             try Task.checkCancellation()
             do {
-                let values = try child.resourceValues(forKeys: Set(keys))
+                let values = try child.resourceValues(forKeys: requestedKeys)
                 if values.isSymbolicLink == true { missed += 1; continue }
                 let entry: Entry
                 if values.isDirectory == true {
@@ -37,6 +62,7 @@ struct Entry: Identifiable {
             } catch is CancellationError { throw CancellationError() }
             catch { missed += 1 }
         }
+        try Task.checkCancellation()
         entries.sort { $0.size == $1.size ? $0.name < $1.name : $0.size > $1.size }
         return Entry(url: url, size: bytes, files: count, skipped: missed, children: entries)
     }

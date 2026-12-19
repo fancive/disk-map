@@ -18,6 +18,23 @@ enum ScanTests {
         let item = try Entry.scan(root)
         precondition(item.files == 2 && item.skipped == 1 && item.size == 100)
         precondition(item.children?.first?.name == "子目录")
+        let previous = [root, item.children!.first!.url]
+        try Data(repeating: 1, count: 12).write(to: sub.appendingPathComponent("new"))
+        let refreshed = try Entry.scan(root).restoringPath(previous)
+        precondition(refreshed.map(\.size) == [112, 72])
+        precondition(item.restoringPath([dir, sub]).count == 1)
+        try manager.removeItem(at: sub)
+        try Data([1]).write(to: sub)
+        let fallback = try Entry.scan(root).restoringPath(previous)
+        precondition(fallback.count == 1 && fallback[0].size == 41)
+        do {
+            _ = try Entry.scan(root.appendingPathComponent("escape"))
+            preconditionFailure("Selected root must not follow a symbolic link")
+        } catch is CocoaError {}
+        do {
+            _ = try Entry.scan(root, depth: 256)
+            preconditionFailure("Depth limit must stop traversal")
+        } catch is CocoaError {}
         let frame = CGRect(x: 0, y: 0, width: 400, height: 200)
         precondition(Tile.layout([0,0], in: frame).isEmpty)
         for sizes: [Int64] in [[60,40], [1,0,1], [1000,10,1], [10], [1,2,3,4,5]] {
@@ -28,7 +45,7 @@ enum ScanTests {
                 precondition(abs(fraction - CGFloat(sizes[tile.id]) / CGFloat(sizes.reduce(0,+))) < 0.000001)
             }
         }
-        print("PASS folder totals, hidden items, symlink isolation, sorting, tile areas")
+        print("PASS folder totals, hidden items, symlink isolation, depth limit, rescan navigation, sorting, tile areas")
     }
     static func tryScan(_ url: URL) -> Entry { try! Entry.scan(url) }
 }

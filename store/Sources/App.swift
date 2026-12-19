@@ -29,7 +29,8 @@ final class Model: ObservableObject {
         scan = nil
         busy = false
     }
-    func start(_ url: URL) {
+    func start(_ url: URL, restoreLocation: Bool = false) {
+        let previous = restoreLocation ? path.map(\.url) : []
         stop()
         let token = generation
         busy = true
@@ -42,7 +43,9 @@ final class Model: ObservableObject {
             busy = false
             scan = nil
             switch result {
-            case .success(let tree): path = [tree]; query = ""
+            case .success(let tree):
+                path = tree.restoringPath(previous)
+                if path.last?.url != previous.last { query = "" }
             case .failure(let reason): error = reason.localizedDescription
             }
         }
@@ -114,7 +117,7 @@ struct Browser: View {
                 }
                 Spacer()
                 if let root = model.path.first, !model.busy {
-                    Button { model.start(root.url) } label: { Label(tr("Rescan", "重新扫描"), systemImage: "arrow.clockwise") }
+                    Button { model.start(root.url, restoreLocation: true) } label: { Label(tr("Rescan", "重新扫描"), systemImage: "arrow.clockwise") }
                         .keyboardShortcut("r", modifiers: .command)
                 }
                 Button { model.choose() } label: { Label(tr("Choose Folder", "选择文件夹"), systemImage: "folder.badge.plus") }
@@ -169,7 +172,11 @@ struct Browser: View {
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(tr("LARGEST FIRST","按大小排列")).font(.caption.bold()).foregroundStyle(.secondary)
+                    HStack {
+                        Text(tr("LARGEST FIRST","按大小排列"))
+                        Spacer()
+                        Text("\(filtered.count) / \(children.count)").monospacedDigit()
+                    }.font(.caption.bold()).foregroundStyle(.secondary)
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             ForEach(filtered) { item in
@@ -187,7 +194,7 @@ struct Browser: View {
                                 Divider()
                             }
                         }.padding(.trailing, 8)
-                    }
+                    }.id(folder.url)
                 }.frame(width: 310)
             }.padding(.horizontal, 20).padding(.bottom, 14)
             Divider()

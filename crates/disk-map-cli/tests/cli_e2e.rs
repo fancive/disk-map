@@ -227,6 +227,43 @@ fn search_hotspots_and_preflight_work_end_to_end() {
     assert_eq!(search_val["count"].as_u64(), Some(1));
     assert_eq!(search_val["results"][0]["name"].as_str(), Some("pkg.tar"));
 
+    let bytes = search_val["results"][0]["allocated_bytes"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let bounded = |min: &str, max: &str| {
+        cli_cmd()
+            .args([
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "search",
+                "",
+                fixture.path().to_str().unwrap(),
+                "--limit",
+                "1",
+                "--min-bytes",
+                min,
+                "--max-bytes",
+                max,
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run bounded search")
+    };
+    let exact = bounded(&bytes, &bytes);
+    assert_ok(&exact, "size-only search");
+    let parsed: Value = serde_json::from_slice(&exact.stdout).unwrap();
+    assert_eq!(parsed["count"], 1);
+    assert_eq!(
+        parsed["results"][0]["allocated_bytes"]
+            .as_u64()
+            .unwrap()
+            .to_string(),
+        bytes
+    );
+    assert!(!bounded("2", "1").status.success());
+
     // Hotspots (all)
     let hs_all = cli_cmd()
         .args([

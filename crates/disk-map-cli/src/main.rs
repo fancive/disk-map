@@ -194,7 +194,13 @@ enum Commands {
         /// Target root directory (defaults to current directory)
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Maximum number of matches to return
+        /// Include entries with at least this many allocated bytes
+        #[arg(long)]
+        min_bytes: Option<u64>,
+        /// Include entries with at most this many allocated bytes
+        #[arg(long)]
+        max_bytes: Option<u64>,
+        /// Maximum number of matches to return (capped at 200)
         #[arg(long, default_value_t = 30)]
         limit: usize,
         /// Output format
@@ -642,8 +648,16 @@ fn main() -> Result<()> {
             query,
             path,
             limit,
+            min_bytes,
+            max_bytes,
             format,
         } => {
+            if matches!((min_bytes, max_bytes), (Some(min), Some(max)) if min > max) {
+                if locale.is_zh() {
+                    bail!("--min-bytes 不能大于 --max-bytes");
+                }
+                bail!("--min-bytes cannot exceed --max-bytes");
+            }
             let root = resolve_root(&path, locale)?;
             let snap = load_or_scan_snapshot(
                 &cache_dir,
@@ -653,7 +667,7 @@ fn main() -> Result<()> {
                 quiet,
                 true,
             )?;
-            let results = snap.search_nodes(&query, limit);
+            let results = snap.search_nodes_by_size(&query, limit, min_bytes, max_bytes);
             match format {
                 SimpleFormat::Json => {
                     let out = serde_json::json!({

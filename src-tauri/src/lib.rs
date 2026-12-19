@@ -1,11 +1,12 @@
+use disk_map_core::actions::{inspect_trash_target_in_root, move_to_trash_in_root};
 use disk_map_core::{
     apply_path_removed, build_live_view_payload, canonical_data_path, collect_cleanup_insights,
     compute_snapshot_diff, default_cache_dir, expand_node_subtree, list_mounted_volumes,
     load_history_baseline, load_snapshot, maybe_record_history_baseline, measure_trash_bytes,
-    measure_volume_with_ledger, move_to_trash, open_full_disk_access_settings,
-    open_trash_in_finder, probe_physical_ledger, refresh_subtree, render_offline_html,
-    reveal_in_finder, run_full_scan_with_live, run_incremental_scan_with_live, save_snapshot,
-    AccessError, CleanupInsights, DeepCulprit, HistoryBaselineMeta, LiveScanPreview, MountedVolume,
+    measure_volume_with_ledger, open_full_disk_access_settings, open_trash_in_finder,
+    probe_physical_ledger, refresh_subtree, render_offline_html, reveal_in_finder,
+    run_full_scan_with_live, run_incremental_scan_with_live, save_snapshot, AccessError,
+    CleanupInsights, DeepCulprit, HistoryBaselineMeta, LiveScanPreview, MountedVolume,
     PhysicalLedger, ScanOptions, ScanProgress, ScanSnapshot, SearchResult, SnapshotDiff,
     TrashPreflight, ViewPayload, MAX_FULL_AGE_SECS,
 };
@@ -86,14 +87,6 @@ fn normalize_existing_target(path: &Path) -> Result<PathBuf, String> {
             .map_err(|e| format!("无法解析目标路径 {}: {}", path.display(), e))?
     };
     Ok(normalize_scope_path(&resolved))
-}
-
-fn is_strictly_within_root(target: &Path, root: &Path) -> Result<bool, String> {
-    let norm_target = normalize_existing_target(target)?;
-    let norm_root = std::fs::canonicalize(root)
-        .map(|p| normalize_scope_path(&p))
-        .unwrap_or_else(|_| normalize_scope_path(root));
-    Ok(norm_target != norm_root && norm_target.starts_with(&norm_root))
 }
 
 fn validate_export_html_path(output_path: &str) -> Result<PathBuf, String> {
@@ -804,6 +797,8 @@ fn cancel_scan(state: State<'_, AppState>) -> bool {
 #[tauri::command]
 async fn search_nodes(
     query: String,
+    min_bytes: Option<u64>,
+    max_bytes: Option<u64>,
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<SearchResult>, String> {
@@ -813,7 +808,7 @@ async fn search_nodes(
         let snap = guard
             .as_ref()
             .ok_or_else(|| "尚未扫描任何目录".to_string())?;
-        Ok(snap.search_nodes(&query, limit.unwrap_or(50)))
+        Ok(snap.search_nodes_by_size(&query, limit.unwrap_or(50), min_bytes, max_bytes))
     })
     .await
     .map_err(|e| format!("搜索线程异常: {}", e))?
@@ -850,14 +845,7 @@ async fn trash_path(
             PathBuf::from(&snap.root_path)
         };
 
-        if !is_strictly_within_root(&target, &root_path)? {
-            return Err(format!(
-                "拒绝删除当前扫描根目录之外或根目录本身的路径: {}",
-                target.display()
-            ));
-        }
-
-        move_to_trash(&target)?;
+        move_to_trash_in_root(&target, &root_path)?;
 
         let (should_save, next_id, snap_root) = {
             let mut guard = lock_write(&snapshot_arc);
@@ -887,9 +875,13 @@ async fn trash_path(
 }
 
 #[tauri::command]
-async fn inspect_trash_target(path: String) -> Result<TrashPreflight, String> {
+async fn inspect_trash_target(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<TrashPreflight, String> {
+    let root = scan_root(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
-        disk_map_core::inspect_trash_target(Path::new(&path))
+        inspect_trash_target_in_root(Path::new(&path), &root)
     })
     .await
     .map_err(|e| format!("删除预检线程异常: {}", e))?
@@ -1118,8 +1110,19 @@ async fn get_snapshot_diff(
     .map_err(|e| format!("计算历史变化线程异常: {}", e))?
 }
 
+fn scan_root(state: &AppState) -> Result<PathBuf, String> {
+    lock_read(&state.snapshot)
+        .as_ref()
+        .map(|snap| PathBuf::from(&snap.root_path))
+        .ok_or_else(|| "当前没有已加载的扫描结果".to_string())
+}
+
 #[tauri::command]
-async fn inspect_trash_batch(paths: Vec<String>) -> Result<Vec<TrashPreflight>, String> {
+async fn inspect_trash_batch(
+    paths: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<TrashPreflight>, String> {
+    let root = scan_root(&state)?;
     tauri::async_runtime::spawn_blocking(move || {
         let deduped = dedup_nested_paths(&paths);
         if deduped.is_empty() {
@@ -1137,7 +1140,7 @@ async fn inspect_trash_batch(paths: Vec<String>) -> Result<Vec<TrashPreflight>, 
                     if idx >= deduped.len() {
                         break;
                     }
-                    let res = disk_map_core::inspect_trash_target(Path::new(&deduped[idx]));
+                    let res = inspect_trash_target_in_root(Path::new(&deduped[idx]), &root);
                     let mut guard = lock_mutex(&slots);
                     guard[idx] = Some(res);
                 });
@@ -1202,28 +1205,7 @@ async fn trash_paths_batch(
 
         for (raw_path, estimated_bytes) in pre_sizes {
             let target = PathBuf::from(&raw_path);
-            match is_strictly_within_root(&target, &root_path) {
-                Ok(true) => {}
-                Ok(false) => {
-                    failed.push(BatchTrashFailure {
-                        path: raw_path,
-                        error: format!(
-                            "拒绝删除当前扫描根目录之外或根目录本身的路径: {}",
-                            target.display()
-                        ),
-                    });
-                    continue;
-                }
-                Err(err) => {
-                    failed.push(BatchTrashFailure {
-                        path: raw_path,
-                        error: err,
-                    });
-                    continue;
-                }
-            }
-
-            match move_to_trash(&target) {
+            match move_to_trash_in_root(&target, &root_path) {
                 Ok(()) => {
                     trashed_bytes = trashed_bytes.saturating_add(estimated_bytes);
                     succeeded.push(raw_path);
@@ -1442,23 +1424,6 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn make_temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "disk-map-app-test-{}-{}-{}",
-            label,
-            std::process::id(),
-            nanos
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn active_cancel_guard_cancels_previous_and_increments_scan_id() {
@@ -1482,26 +1447,6 @@ mod tests {
 
         drop(g2);
         assert!(lock_mutex(&slot).is_none());
-    }
-
-    #[test]
-    fn root_scope_check_enforces_strict_containment() {
-        let base = make_temp_dir("scope");
-        let root = base.join("root");
-        let sibling = base.join("root2");
-        let child = root.join("sub/file.bin");
-        let outside = sibling.join("other.bin");
-        fs::create_dir_all(child.parent().unwrap()).unwrap();
-        fs::create_dir_all(&sibling).unwrap();
-        fs::write(&child, b"ok").unwrap();
-        fs::write(&outside, b"nope").unwrap();
-
-        assert!(is_strictly_within_root(&child, &root).unwrap());
-        assert!(!is_strictly_within_root(&root, &root).unwrap());
-        assert!(!is_strictly_within_root(&outside, &root).unwrap());
-        assert!(!is_strictly_within_root(&root.join("../root2/other.bin"), &root).unwrap());
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

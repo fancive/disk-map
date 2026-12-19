@@ -148,12 +148,17 @@ export async function getNodeCulprits(nodeId: number): Promise<DeepCulprit[]> {
   return invoke<DeepCulprit[]>("get_node_culprits", { nodeId });
 }
 
-export async function searchNodes(query: string, limit?: number): Promise<SearchResult[]> {
+export async function searchNodes(
+  query: string,
+  limit?: number,
+  minBytes?: number,
+  maxBytes?: number,
+): Promise<SearchResult[]> {
   if (!isTauriRuntime()) {
     const demo = await loadDemoModule();
-    return demo.demoSearchNodes(query, limit);
+    return demo.demoSearchNodes(query, limit, minBytes, maxBytes);
   }
-  return invoke<SearchResult[]>("search_nodes", { query, limit });
+  return invoke<SearchResult[]>("search_nodes", { query, limit, minBytes, maxBytes });
 }
 
 export async function cancelScan(): Promise<boolean> {
