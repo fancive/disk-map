@@ -8,6 +8,7 @@ pub mod insights;
 pub mod macos_scan;
 pub mod model;
 pub mod policy;
+mod search;
 pub mod snapshot;
 pub mod volume;
 
@@ -401,6 +402,20 @@ mod tests {
         assert_eq!(multi[0].node_id, None);
         assert_eq!(multi[0].parent_node_id, cache_xcode_id);
         assert_eq!(multi[0].key, format!("file:{}:index.bin", cache_xcode_id));
+
+        // A large directory can contain a small match. Filter before ranking, even for limit=1.
+        let file_size = multi[0].allocated_bytes;
+        let small = snap.search_nodes(&format!("TYPE:file xcode <{file_size}"), 1);
+        assert_eq!(small.len(), 1);
+        assert_eq!(small[0].name, "archive.bin");
+        let exact = snap.search_nodes(&format!("type:file >={file_size} <={file_size}"), 1);
+        assert_eq!(exact[0].name, "index.bin");
+        assert!(snap
+            .search_nodes(&format!("type:file >{file_size}"), 50)
+            .is_empty());
+        let dirs = snap.search_nodes("type:dir xcode", 50);
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs.iter().all(|hit| hit.node_id.is_some()));
 
         // Verify directory metadata fields on a directory hit.
         let dir_hits = snap.search_nodes("library xcode", 50);
@@ -1369,9 +1384,8 @@ mod tests {
     #[test]
     fn save_snapshot_atomic_unique_tmp_and_roundtrip() {
         use std::collections::hash_map::DefaultHasher;
-        use std::ffi::CString;
         use std::hash::{Hash, Hasher};
-        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, SystemTime};
 
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
@@ -1386,53 +1400,23 @@ mod tests {
         let p2 = snapshot_file_for_root(cache.path(), root);
         assert_eq!(p1, p2);
 
-        // Create one stale (> 1h old) .tmp file and one fresh .tmp file in cache_dir.
-        let stale_tmp = cache.path().join("snap-orphaned-old.tmp");
-        let fresh_tmp = cache.path().join("snap-recent.tmp");
-        write_bytes(&stale_tmp, 64);
-        write_bytes(&fresh_tmp, 64);
-
-        // Backdate stale_tmp mtime by 2 hours using libc::utimes.
-        let two_hours_ago = (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as libc::time_t)
-            - 7200;
-        let tv = [
-            libc::timeval {
-                tv_sec: two_hours_ago,
-                tv_usec: 0,
-            },
-            libc::timeval {
-                tv_sec: two_hours_ago,
-                tv_usec: 0,
-            },
-        ];
-        let c_stale = CString::new(stale_tmp.as_os_str().as_bytes()).unwrap();
-        unsafe {
-            assert_eq!(libc::utimes(c_stale.as_ptr(), tv.as_ptr()), 0);
+        let stale = cache.path().join("snap-0123456789abcdef.123.1.tmp");
+        let fresh = cache.path().join("snap-0123456789abcdef.123.2.tmp");
+        let unrelated = cache.path().join("editor.tmp");
+        let similar = cache.path().join("snap-not-ours.tmp");
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        for path in [&stale, &unrelated, &similar] {
+            File::create(path).unwrap().set_modified(old).unwrap();
         }
-
-        // Save snapshot -> atomic write, cleans up stale .tmp, leaves fresh .tmp intact, no own .tmp left.
+        write_bytes(&fresh, 64);
         let saved = save_snapshot(cache.path(), &snap).unwrap();
         assert_eq!(saved, p1);
-        assert!(
-            !stale_tmp.exists(),
-            "stale .tmp older than 1h should be cleaned up"
-        );
-        assert!(fresh_tmp.exists(), "fresh .tmp should not be removed");
-        let leftover_own_tmps: Vec<_> = fs::read_dir(cache.path())
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.ends_with(".tmp") && name != "snap-recent.tmp"
-            })
-            .collect();
-        assert!(
-            leftover_own_tmps.is_empty(),
-            "no leftover save_snapshot tmp files should remain: {:?}",
-            leftover_own_tmps
+        assert!(!stale.exists());
+        assert!(unrelated.exists() && similar.exists() && fresh.exists());
+        assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 4);
+        assert_eq!(
+            fs::metadata(&saved).unwrap().permissions().mode() & 0o077,
+            0
         );
 
         let loaded = load_snapshot(cache.path(), root).expect("FNV-1a snapshot should reload");

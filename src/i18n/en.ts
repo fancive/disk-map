@@ -95,6 +95,7 @@ export const en = {
     searchAria: "Search scanned paths",
     searchResultsAria: "Search results",
     searchLoading: "Searching...",
+    searchFailed: "Search failed. Refocus the search field to retry.",
     searchEmpty: "No matching paths",
     searchFooter:
       "Searches scanned folders & top 12 files per folder. Expand summarized folders to search inside them.",
@@ -102,6 +103,8 @@ export const en = {
   },
   loading: {
     scanningTitle: "Scanning disk usage...",
+    failedTitle: "Unable to scan folder",
+    retry: "Retry",
     progress: (dirs: string, files: string, bytes: string) =>
       `Scanned ${dirs} folders · ${files} files · ${bytes}`,
   },
@@ -367,15 +370,44 @@ export const en = {
       `${errCount} inaccessible ${errRaw === 1 ? "path" : "paths"} · ${excludedCount} skipped by default`,
     bannerTitleExcludedOnly: (count: string, raw: number) =>
       `${count} ${raw === 1 ? "path" : "paths"} skipped by default`,
+    bannerTitleLoading: "Loading access errors...",
+    bannerTitleLoadingWithExcluded: (count: string) =>
+      `Loading access errors… · ${count} skipped by default`,
+    bannerTitleFailed: "Failed to load access errors",
+    bannerTitleFailedWithExcluded: (count: string) =>
+      `Failed to load access errors · ${count} skipped by default`,
+    bannerTitleScanning: "Scanning for inaccessible paths...",
     bannerDesc:
       "macOS blocks Mail, Messages containers, and some system folders by default. Grant Full Disk Access to Disk Map and rescan to account for unlocated space.",
     bannerDescExcludedOnly:
       "Desktop, Documents, and cloud-synced folders are skipped by default to avoid triggering on-demand downloads. Enable them below to include their space.",
+    bannerDescLoading: "Fetching inaccessible paths from the latest scan.",
+    bannerDescLoadingWithExcluded:
+      "Known skipped paths are shown below while inaccessible paths load.",
+    bannerDescFailed: "Retry loading the list, or run a full rescan.",
+    bannerDescFailedWithExcluded:
+      "Known skipped paths remain listed below. Retry loading or run a full rescan.",
+    bannerDescScanning: "Inaccessible paths will appear once the scan finishes.",
+    retryLoad: "Retry",
     openSettings: "Open System Settings",
     rescanAfterGranting: "Rescan after granting",
     includeCloudButton: "Include Desktop & Cloud",
     searchPlaceholder: "Filter inaccessible and skipped paths...",
+    searchAria: "Filter inaccessible and skipped paths",
     shownCount: (shown: string, total: string) => `Showing ${shown} of ${total}`,
+    rangeCount: (start: string, end: string, total: string) =>
+      `Showing ${start}–${end} of ${total}`,
+    filteredRangeCount: (
+      range: string,
+      matched: string,
+      total: string,
+      matchedRaw: number,
+    ) => `Showing ${range} of ${matched} ${matchedRaw === 1 ? "match" : "matches"} (${total} total)`,
+    filteredZeroCount: (total: string) => `0 matches (${total} total)`,
+    paginationAria: "Inaccessible paths pagination",
+    previousPage: "Previous",
+    nextPage: "Next",
+    pageIndicator: (page: string, totalPages: string) => `Page ${page} of ${totalPages}`,
     columns: {
       path: "Path",
       status: "Status",
@@ -423,6 +455,7 @@ export const en = {
     hardlinksAndSparseCaveat: (hardlinked: string, sparse: string) =>
       `Contains ${hardlinked} hard-linked and ${sparse} sparse files. Moving to Trash may not immediately reclaim the full reported space.`,
     lsofSkipped: "Process handle check was unavailable for this item.",
+    mismatch: "The checked paths differ from your selection. Rescan before trying again.",
     partialInspection: "Inspection sampled part of this large folder due to size limits.",
     preflightFailed: "Unable to inspect this target before moving to Trash:",
     cancel: "Cancel",

@@ -227,6 +227,24 @@ fn search_hotspots_and_preflight_work_end_to_end() {
     assert_eq!(search_val["count"].as_u64(), Some(1));
     assert_eq!(search_val["results"][0]["name"].as_str(), Some("pkg.tar"));
 
+    let filtered = cli_cmd()
+        .args([
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "search",
+            "type:file >170KB <220K",
+            fixture.path().to_str().unwrap(),
+            "--limit",
+            "1",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_ok(&filtered, "disk-map search with filters");
+    let result: Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    assert_eq!(result["results"][0]["name"], "pkg.tar");
+
     // Hotspots (all)
     let hs_all = cli_cmd()
         .args([

@@ -61,19 +61,64 @@ fn legacy_snapshot_file_for_root(cache_dir: &Path, root_path: &Path) -> PathBuf 
     cache_dir.join(format!("snap-{:016x}.bin", digest))
 }
 
+// --cache-dir can point at a shared directory. Only consider names generated
+// by our snapshot writer, never every *.tmp file in that directory.
+fn is_snapshot_temp(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix("snap-")
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let mut parts = stem.split('.');
+    let Some(digest) = parts.next() else {
+        return false;
+    };
+    digest.len() == 16
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        && parts.next().is_some_and(|s| s.parse::<u32>().is_ok())
+        && parts.next().is_some_and(|s| s.parse::<u64>().is_ok())
+        && parts.next().is_none()
+}
+
+/// Write privately beside the destination and publish only a complete file.
+/// A collision must never truncate or unlink a file we didn't create.
+pub(crate) fn write_cache_atomically(
+    target: &Path,
+    write: impl FnOnce(File) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let (tmp, file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = target.with_extension(format!("{}.{seq}.tmp", std::process::id()));
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("无法创建缓存临时文件 {}: {}", tmp.display(), e)),
+        }
+    };
+    let result = write(file).and_then(|()| {
+        fs::rename(&tmp, target).map_err(|e| format!("提交缓存失败 {}: {}", target.display(), e))
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 fn cleanup_stale_tmp_files(cache_dir: &Path) {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return;
     };
     let now = SystemTime::now();
     for entry in entries.flatten() {
-        let path = entry.path();
-        let is_tmp = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e == "tmp")
-            .unwrap_or(false);
-        if !is_tmp {
+        if !entry.file_name().to_str().is_some_and(is_snapshot_temp) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -87,7 +132,7 @@ fn cleanup_stale_tmp_files(cache_dir: &Path) {
         };
         if let Ok(age) = now.duration_since(modified) {
             if age >= STALE_TMP_AGE {
-                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(entry.path());
             }
         }
     }
@@ -98,17 +143,7 @@ pub fn save_snapshot(cache_dir: &Path, snapshot: &ScanSnapshot) -> Result<PathBu
         .map_err(|e| format!("无法创建缓存目录 {}: {}", cache_dir.display(), e))?;
     let digest = snapshot_digest_for_root(Path::new(&snapshot.root_path));
     let target = cache_dir.join(format!("snap-{:016x}.bin", digest));
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = cache_dir.join(format!(
-        "snap-{:016x}.{}.{}.tmp",
-        digest,
-        std::process::id(),
-        seq
-    ));
-
-    let write_res: Result<(), String> = (|| {
-        let file =
-            File::create(&tmp).map_err(|e| format!("写入快照失败 {}: {}", tmp.display(), e))?;
+    write_cache_atomically(&target, |file| {
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
 
         let mut header = [0u8; SNAPSHOT_HEADER_LEN];
@@ -135,17 +170,7 @@ pub fn save_snapshot(cache_dir: &Path, snapshot: &ScanSnapshot) -> Result<PathBu
         file.sync_data()
             .map_err(|e| format!("同步快照到磁盘失败: {}", e))?;
         Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-
-    if let Err(e) = fs::rename(&tmp, &target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("提交快照失败: {}", e));
-    }
+    })?;
 
     cleanup_stale_tmp_files(cache_dir);
     Ok(target)
@@ -192,4 +217,23 @@ pub fn load_snapshot(cache_dir: &Path, root_path: &Path) -> Option<ScanSnapshot>
         return load_snapshot_from_file(&legacy, &canonical_str);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_write_preserves_previous_cache_and_cleans_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sample.bin");
+        fs::write(&target, b"original").unwrap();
+        let result = write_cache_atomically(&target, |mut file| {
+            file.write_all(b"partial").unwrap();
+            Err("interrupted".to_string())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
 }

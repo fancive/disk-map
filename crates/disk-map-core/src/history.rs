@@ -265,17 +265,7 @@ fn save_baseline(cache_dir: &Path, baseline: &HistoryBaseline) -> Result<PathBuf
         .map_err(|e| format!("无法创建历史基线目录 {}: {}", dir.display(), e))?;
 
     let target = dir.join(format!("{}.hsnap", baseline.meta.id));
-    let seq = HISTORY_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(
-        "{}.{}.{}.tmp",
-        baseline.meta.id,
-        std::process::id(),
-        seq
-    ));
-
-    let write_res: Result<(), String> = (|| {
-        let file = File::create(&tmp)
-            .map_err(|e| format!("创建历史基线临时文件失败 {}: {}", tmp.display(), e))?;
+    crate::snapshot::write_cache_atomically(&target, |file| {
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
 
         let mut header = [0u8; HISTORY_HEADER_LEN];
@@ -302,17 +292,7 @@ fn save_baseline(cache_dir: &Path, baseline: &HistoryBaseline) -> Result<PathBuf
         file.sync_data()
             .map_err(|e| format!("同步历史基线到磁盘失败: {}", e))?;
         Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-
-    if let Err(e) = fs::rename(&tmp, &target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("提交历史基线失败: {}", e));
-    }
+    })?;
 
     Ok(target)
 }

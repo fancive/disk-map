@@ -177,7 +177,7 @@ export async function inspectTrashTarget(path: string): Promise<TrashPreflight> 
 }
 
 export async function trashPath(
-  path: string,
+  { path, identity }: TrashPreflight,
   currentNodeId: number,
   maxDepth: number,
 ): Promise<ViewPayload> {
@@ -185,7 +185,7 @@ export async function trashPath(
     const demo = await loadDemoModule();
     return demo.demoTrashPath(path, currentNodeId, maxDepth);
   }
-  return invoke<ViewPayload>("trash_path", { path, currentNodeId, maxDepth });
+  return invoke<ViewPayload>("trash_path", { path, identity, currentNodeId, maxDepth });
 }
 
 export async function listVolumes(): Promise<MountedVolume[]> {
@@ -237,15 +237,17 @@ export async function inspectTrashBatch(paths: string[]): Promise<TrashPreflight
 }
 
 export async function trashPathsBatch(
-  paths: string[],
+  reviewed: TrashPreflight[],
   currentNodeId: number,
   maxDepth: number,
 ): Promise<BatchTrashResult> {
+  const paths = reviewed.map((item) => item.path);
+  const identities = Object.fromEntries(reviewed.map((item) => [item.path, item.identity]));
   if (!isTauriRuntime()) {
     const demo = await loadDemoModule();
     return demo.demoTrashPathsBatch(paths, currentNodeId, maxDepth);
   }
-  return invoke<BatchTrashResult>("trash_paths_batch", { paths, currentNodeId, maxDepth });
+  return invoke<BatchTrashResult>("trash_paths_batch", { paths, identities, currentNodeId, maxDepth });
 }
 
 export async function openInTerminal(path: string): Promise<void> {

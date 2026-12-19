@@ -189,7 +189,8 @@ enum Commands {
     },
     /// Search cached (or freshly scanned) files and directories by multi-token substring
     Search {
-        /// Search query (whitespace-separated tokens matched case-insensitively)
+        /// Case-insensitive path tokens, type:file or type:dir, and allocated size filters.
+        /// Quote the query in your shell, e.g. 'type:file >=500M <2GB archive'.
         query: String,
         /// Target root directory (defaults to current directory)
         #[arg(default_value = ".")]

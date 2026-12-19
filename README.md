@@ -25,6 +25,21 @@
 - **Safe by default.** Supports Reveal in Finder and recoverable Move to Trash with confirmation and system-path guards. Never deletes permanently, and lists permission-blocked paths transparently.
 - **Shared CLI engine.** Ships a standalone `disk-map` binary backed by the same incremental cache for scripts and coding agents.
 
+## Find large files and folders
+
+In the desktop app, press **⌘F** or **⌘K** to focus search. Use ↑ and ↓ to select a result, Return to open it and Esc to dismiss. The CLI accepts the same queries. Quote the entire query so your shell passes the comparison operators through.
+
+```bash
+disk-map search 'type:file >=500M <2G' ~/Downloads --limit 10 --format json
+disk-map search 'type:dir caches >1GB' ~/Library
+```
+
+Each space-separated condition must match. Path fragments ignore case. Size filters compare **allocated bytes** with `>`, `>=`, `<` or `<=`. Units are decimal (1 GB = 1,000,000,000 bytes). Use K, M, G or T with an optional B, or omit the unit for bytes. Results are ranked largest first after filtering.
+
+The snapshot includes scanned directories and up to 12 of the largest files per directory. Expand a summarized folder in the app before searching its contents. The [read-only Mac App Store edition](store/README.md) filters the current folder by name and reports logical sizes.
+
+Before moving items to Trash, Disk Map checks their paths and file identities again. If an item has been replaced, rescan and review the selection. Moving files to Trash alone does not free their space.
+
 ## Benchmark
 
 Measured on Apple M5 (10 cores) over **40,458 directories / 269,239 files (18.64 GB)**, 5 interleaved warm runs including process startup (all methods matched 18.64 GB with 0 errors; reproduce via `python3 scripts/bench_scan.py <dir>`):

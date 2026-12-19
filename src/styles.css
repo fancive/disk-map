@@ -738,10 +738,10 @@ input {
 .search-dropdown {
   position: absolute;
   top: calc(100% + 6px);
-  right: 0;
+  left: 0;
   width: 380px;
   max-width: min(400px, calc(100vw - 48px));
-  max-height: 380px;
+  max-height: min(380px, var(--search-space, 380px));
   overflow: hidden;
   padding: 5px;
   border-radius: var(--radius-md);
@@ -762,6 +762,7 @@ input {
 }
 
 .search-result-item {
+  flex-shrink: 0;
   width: 100%;
   display: flex;
   align-items: center;
@@ -904,7 +905,7 @@ input {
 .treemap-stage {
   position: relative;
   flex: 1;
-  min-height: 320px;
+  min-height: 0;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-hairline);
   background: var(--treemap-bg);
@@ -1666,12 +1667,28 @@ input {
   background: var(--bg-subtle);
   border: 1px solid var(--border-hairline);
   margin-bottom: 14px;
+  flex-shrink: 0;
+}
+
+.errors-panel .fda-banner.is-error {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
+.errors-panel .fda-banner.is-error h3 {
+  color: var(--danger);
 }
 
 .fda-banner h3 {
   margin: 0 0 4px;
   font-size: var(--text-body);
   font-weight: 600;
+}
+
+.errors-panel .fda-banner-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .fda-banner p {
@@ -1689,12 +1706,30 @@ input {
   flex-shrink: 0;
 }
 
+.errors-panel .access-retry-btn {
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.errors-panel .access-retry-btn:hover:not(:disabled) {
+  background: var(--danger-bg-hover);
+  border-color: var(--danger-border-hover);
+}
+
 .errors-search-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   margin-bottom: 12px;
+  flex-shrink: 0;
+}
+
+.errors-panel .search-input {
+  width: min(320px, 100%);
+  flex: 0 1 320px;
+  min-width: 200px;
 }
 
 .search-input {
@@ -1745,6 +1780,98 @@ input {
 
 .access-reason-cell {
   white-space: nowrap;
+}
+
+.errors-panel .errors-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 2px 0;
+  border-top: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.errors-panel .errors-page-status {
+  font-size: var(--text-sm);
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.errors-panel .access-page-btn {
+  height: 32px;
+  padding: 0 12px;
+}
+
+.errors-panel .access-page-btn:focus-visible,
+.errors-panel .access-retry-btn:focus-visible,
+.errors-panel .fda-actions button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (min-width: 961px) and (max-height: 760px) {
+  .errors-panel {
+    padding-top: 6px;
+    overflow-y: auto;
+  }
+
+  .errors-panel .fda-banner {
+    padding: 8px 12px;
+    margin-bottom: 6px;
+    gap: 6px 12px;
+  }
+
+  .errors-panel .fda-banner > div:first-child {
+    flex: 1 1 260px;
+    min-width: 0;
+  }
+
+  .errors-panel .fda-banner h3 {
+    margin-bottom: 2px;
+    line-height: 1.25;
+  }
+
+  .errors-panel .fda-banner p {
+    line-height: 1.3;
+  }
+
+  .errors-panel .fda-actions {
+    gap: 6px;
+  }
+
+  .errors-panel .fda-actions button {
+    height: 28px;
+    padding: 0 9px;
+  }
+
+  .errors-panel .errors-search-row {
+    margin-bottom: 5px;
+  }
+
+  .errors-panel .search-input {
+    height: 28px;
+  }
+
+  .errors-panel .table-scroll {
+    min-height: 76px;
+  }
+
+  .errors-panel .disk-table th,
+  .errors-panel .disk-table td {
+    padding: 5px 10px;
+  }
+
+  .errors-panel .errors-pagination {
+    padding: 5px 2px 2px;
+  }
+
+  .errors-panel .access-page-btn {
+    height: 28px;
+    padding: 0 10px;
+  }
 }
 
 /* Buttons & Modal */
@@ -1820,6 +1947,9 @@ input {
 }
 
 .modal-sheet {
+  max-height: 90vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   width: min(460px, 92vw);
   padding: 22px 24px;
   border-radius: 12px;
@@ -2229,6 +2359,7 @@ input {
 }
 
 .search-dropdown-footer {
+  flex-shrink: 0;
   margin-top: 4px;
   padding: 7px 10px 4px;
   border-top: 1px solid var(--border-hairline);
@@ -3149,6 +3280,7 @@ input {
 
 /* Phase 4B: Multi-Volume Switcher & Recent Roots */
 .root-switcher-anchor {
+  flex: 1;
   position: relative;
   min-width: 0;
 }
@@ -3547,7 +3679,56 @@ input {
   }
 }
 
+@media (max-width: 1110px) {
+  .map-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .breadcrumb-wrap {
+    grid-column: 1 / -1;
+  }
+  .search-wrap {
+    max-width: none;
+  }
+}
+
+@media (min-width: 961px) and (max-height: 760px) {
+  .app-shell {
+    padding-block: 12px;
+  }
+  .volume-summary {
+    padding: 10px 0 12px;
+  }
+  .legend-row {
+    padding-block: 2px;
+    font-size: var(--text-sm);
+  }
+  .donut-wrap, .donut-svg {
+    width: 124px;
+    height: 124px;
+  }
+  .donut-total {
+    font-size: var(--text-body);
+  }
+  .tab-btn {
+    padding-block: 9px;
+  }
+  .workspace-split {
+    padding-top: 10px;
+  }
+  .collector-drawer {
+    max-height: 16vh;
+  }
+  .app-shell:has(> .errors-panel) > .error-toast:not(.scan-preview-failure) {
+    margin-top: 4px;
+    padding-block: 2px;
+  }
+}
+
 @media (max-width: 960px) {
+  .treemap-stage {
+    min-height: 320px;
+  }
   .app-shell {
     height: auto;
     min-height: 100vh;

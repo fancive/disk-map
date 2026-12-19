@@ -11,9 +11,38 @@ struct Entry: Identifiable {
     var name: String { url.lastPathComponent }
     var folder: Bool { children != nil }
 
-    static func scan(_ url: URL, depth: Int = 0) throws -> Entry {
+    // Only reuse the navigation URLs. Every displayed entry must come from the new scan.
+    func restoring(_ previous: [URL]) -> [Entry] {
+        var path = [self]
+        guard previous.first == url else { return path }
+        for destination in previous.dropFirst() {
+            guard let next = path.last?.children?.first(where: { $0.folder && $0.url == destination })
+            else { break }
+            path.append(next)
+        }
+        return path
+    }
+
+    private static let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]
+    private static let keySet = Set(keys)
+
+    static func scan(_ url: URL, onProgress: (Int) -> Void = { _ in }) throws -> Entry {
+        var visited = 0
+        var lastUpdate = ContinuousClock.now
+        let tree = try readDirectory(url, depth: 0) {
+            visited += 1
+            if visited.isMultiple(of: 256), lastUpdate.duration(to: .now) >= .milliseconds(120) {
+                lastUpdate = .now
+                onProgress(visited)
+            }
+        }
         try Task.checkCancellation()
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey]
+        onProgress(visited)
+        return tree
+    }
+
+    private static func readDirectory(_ url: URL, depth: Int, visit: () -> Void) throws -> Entry {
+        try Task.checkCancellation()
         guard depth < 256 else { throw CocoaError(.fileReadUnknown) }
         let urls = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: keys)
         var bytes: Int64 = 0
@@ -21,12 +50,13 @@ struct Entry: Identifiable {
         var entries: [Entry] = []
         for child in urls {
             try Task.checkCancellation()
+            visit()
             do {
-                let values = try child.resourceValues(forKeys: Set(keys))
+                let values = try child.resourceValues(forKeys: keySet)
                 if values.isSymbolicLink == true { missed += 1; continue }
                 let entry: Entry
                 if values.isDirectory == true {
-                    entry = try scan(child, depth: depth + 1)
+                    entry = try readDirectory(child, depth: depth + 1, visit: visit)
                 } else if values.isRegularFile == true, let size = values.fileSize {
                     entry = Entry(url: child, size: Int64(size), files: 1, skipped: 0, children: nil)
                 } else { missed += 1; continue }
@@ -39,6 +69,19 @@ struct Entry: Identifiable {
         }
         entries.sort { $0.size == $1.size ? $0.name < $1.name : $0.size > $1.size }
         return Entry(url: url, size: bytes, files: count, skipped: missed, children: entries)
+    }
+}
+
+struct FolderResults {
+    let matches: [Entry]
+    let tiles: [Entry]
+    let matchingBytes: Int64
+
+    init(_ folder: Entry, query: String) {
+        let children = folder.children ?? []
+        matches = query.isEmpty ? children : children.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        tiles = Array(matches.prefix(80).prefix { $0.size > 0 })
+        matchingBytes = query.isEmpty ? folder.size : matches.reduce(0) { $0 + $1.size }
     }
 }
 

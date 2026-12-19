@@ -278,6 +278,7 @@ export interface ActiveHandle {
 }
 
 export interface TrashPreflight {
+  identity: string;
   path: string;
   name: string;
   is_dir: boolean;

@@ -97,12 +97,15 @@ export const zhCN: Messages = {
     searchAria: "搜索已扫描路径",
     searchResultsAria: "搜索结果",
     searchLoading: "搜索中...",
+    searchFailed: "搜索失败，请重新聚焦搜索框重试。",
     searchEmpty: "没有匹配的路径",
     searchFooter: "仅搜索已扫描目录与每目录前 12 大文件；展开汇总目录后可搜索其内部。",
     scanProgressDirs: (count: string) => `正在扫描 ${count} 个目录`,
   },
   loading: {
     scanningTitle: "正在高速扫描目录空间...",
+    failedTitle: "无法扫描文件夹",
+    retry: "重试",
     progress: (dirs: string, files: string, bytes: string) =>
       `已扫描 ${dirs} 个目录 · ${files} 个文件 · ${bytes}`,
   },
@@ -363,15 +366,38 @@ export const zhCN: Messages = {
     bannerTitleCombined: (errCount: string, _errRaw: number, excludedCount: string) =>
       `${errCount} 个无法访问 · ${excludedCount} 个默认未扫描`,
     bannerTitleExcludedOnly: (count: string) => `${count} 个路径默认未扫描`,
+    bannerTitleLoading: "正在加载访问错误列表...",
+    bannerTitleLoadingWithExcluded: (count: string) =>
+      `正在加载访问错误列表… · ${count} 个默认未扫描`,
+    bannerTitleFailed: "访问错误列表加载失败",
+    bannerTitleFailedWithExcluded: (count: string) =>
+      `访问错误列表加载失败 · ${count} 个默认未扫描`,
+    bannerTitleScanning: "正在扫描无法访问的路径...",
     bannerDesc:
       "macOS 默认会拦截邮件、信息容器及部分系统目录。为 Disk Map 开启「完全磁盘访问权限」后重新扫描，即可补齐未定位空间。",
     bannerDescExcludedOnly:
       "桌面、文稿与云盘同步目录默认跳过，以避免触发 iCloud 或云盘按需下载。可点击右侧按钮一键开启扫描。",
+    bannerDescLoading: "正在读取本次扫描中无法访问的路径。",
+    bannerDescLoadingWithExcluded: "正在读取无法访问的路径，下方先展示已知的默认未扫描路径。",
+    bannerDescFailed: "请重试加载列表，或重新执行全量扫描。",
+    bannerDescFailedWithExcluded: "下方仍保留已知的默认未扫描路径，可重试加载或重新全量扫描。",
+    bannerDescScanning: "无法访问的路径将在扫描完成后显示。",
+    retryLoad: "重试",
     openSettings: "打开系统权限设置",
     rescanAfterGranting: "授权后重新扫描",
     includeCloudButton: "开启桌面与云盘扫描",
     searchPlaceholder: "筛选无法访问或默认跳过的路径...",
+    searchAria: "筛选无法访问或默认跳过的路径",
     shownCount: (shown: string, total: string) => `显示 ${shown} / ${total} 条`,
+    rangeCount: (start: string, end: string, total: string) =>
+      `显示第 ${start}–${end} 条，共 ${total} 条`,
+    filteredRangeCount: (range: string, matched: string, total: string) =>
+      `显示第 ${range} 条，共 ${matched} 条匹配（总计 ${total} 条）`,
+    filteredZeroCount: (total: string) => `0 条匹配（总计 ${total} 条）`,
+    paginationAria: "无法访问路径分页",
+    previousPage: "上一页",
+    nextPage: "下一页",
+    pageIndicator: (page: string, totalPages: string) => `第 ${page} / ${totalPages} 页`,
     columns: {
       path: "路径",
       status: "状态",
@@ -417,6 +443,7 @@ export const zhCN: Messages = {
     hardlinksAndSparseCaveat: (hardlinked: string, sparse: string) =>
       `包含 ${hardlinked} 个硬链接文件和 ${sparse} 个稀疏文件，移到废纸篓后可能不会立即释放全部统计空间。`,
     lsofSkipped: "当前未能完成进程占用检查（不阻止移到废纸篓）。",
+    mismatch: "预检路径与所选项目不一致，请重新扫描后再试。",
     partialInspection: "目标目录较大，预检仅抽样检查了部分文件。",
     preflightFailed: "移到废纸篓前无法完成安全预检：",
     cancel: "取消",

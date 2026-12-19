@@ -1,13 +1,21 @@
-import { useCallback, useMemo, useState } from "react";
-import { useI18n } from "../i18n";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useI18n, type Locale, type Messages } from "../i18n";
 import type { AccessError, ExcludedEntry } from "../types";
+import {
+  ACCESS_ERRORS_PAGE_SIZE,
+  filterAccessRows,
+  paginateItems,
+} from "../utils/accessPagination";
 import { formatCount } from "../utils/format";
 
-interface AccessErrorsViewProps {
+export interface AccessErrorsViewProps {
   errors: AccessError[];
   excludedPaths: ExcludedEntry[];
   includeCloud: boolean;
   scanning?: boolean;
+  errorsLoading?: boolean;
+  errorsFailed?: boolean;
+  onRetryErrors?: () => void;
   onOpenFda: () => void;
   onRefreshFull: () => void;
   onEnableIncludeCloud: () => void;
@@ -23,17 +31,89 @@ interface UnifiedRow {
   detail: string;
 }
 
+function getBannerCopy(params: {
+  isLoading: boolean;
+  isFailed: boolean;
+  scanning: boolean;
+  errorCount: number;
+  excludedCount: number;
+  locale: Locale;
+  messages: Messages;
+}): { title: string; desc: string } {
+  const { isLoading, isFailed, scanning, errorCount, excludedCount, locale, messages } = params;
+  const errFmt = formatCount(errorCount, locale);
+  const exclFmt = formatCount(excludedCount, locale);
+
+  if (isLoading) {
+    return excludedCount > 0
+      ? {
+          title: messages.errors.bannerTitleLoadingWithExcluded(exclFmt),
+          desc: messages.errors.bannerDescLoadingWithExcluded,
+        }
+      : {
+          title: messages.errors.bannerTitleLoading,
+          desc: messages.errors.bannerDescLoading,
+        };
+  }
+
+  if (isFailed) {
+    return excludedCount > 0
+      ? {
+          title: messages.errors.bannerTitleFailedWithExcluded(exclFmt),
+          desc: messages.errors.bannerDescFailedWithExcluded,
+        }
+      : {
+          title: messages.errors.bannerTitleFailed,
+          desc: messages.errors.bannerDescFailed,
+        };
+  }
+
+  if (scanning && errorCount === 0 && excludedCount === 0) {
+    return {
+      title: messages.errors.bannerTitleScanning,
+      desc: messages.errors.bannerDescScanning,
+    };
+  }
+
+  if (errorCount > 0 && excludedCount > 0) {
+    return {
+      title: messages.errors.bannerTitleCombined(errFmt, errorCount, exclFmt),
+      desc: messages.errors.bannerDesc,
+    };
+  }
+
+  if (errorCount === 0 && excludedCount > 0) {
+    return {
+      title: messages.errors.bannerTitleExcludedOnly(exclFmt, excludedCount),
+      desc: messages.errors.bannerDescExcludedOnly,
+    };
+  }
+
+  return {
+    title: messages.errors.bannerTitle(errFmt, errorCount),
+    desc: messages.errors.bannerDesc,
+  };
+}
+
 export function AccessErrorsView({
   errors,
   excludedPaths,
   includeCloud,
   scanning = false,
+  errorsLoading = false,
+  errorsFailed = false,
+  onRetryErrors,
   onOpenFda,
   onRefreshFull,
   onEnableIncludeCloud,
 }: AccessErrorsViewProps) {
   const { locale, messages } = useI18n();
   const [query, setQuery] = useState("");
+  const [page, setPage] = useState(1);
+  const tableScrollRef = useRef<HTMLDivElement>(null);
+
+  const isLoading = errorsLoading;
+  const isFailed = !errorsLoading && errorsFailed;
 
   const localizeErrorReason = useCallback(
     (reason: string): string => {
@@ -120,46 +200,108 @@ export function AccessErrorsView({
     messages.errors.status.inaccessible,
   ]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return allRows;
-    return allRows.filter(
-      (row) =>
-        row.path.toLowerCase().includes(q) ||
-        row.statusLabel.toLowerCase().includes(q) ||
-        row.reasonRaw.toLowerCase().includes(q) ||
-        row.reasonLabel.toLowerCase().includes(q) ||
-        row.detail.toLowerCase().includes(q),
+  const filtered = useMemo(() => filterAccessRows(allRows, query), [allRows, query]);
+
+  const pagination = useMemo(
+    () => paginateItems(filtered, page, ACCESS_ERRORS_PAGE_SIZE),
+    [filtered, page],
+  );
+
+  useEffect(() => {
+    if (page !== pagination.page) {
+      setPage(pagination.page);
+    }
+  }, [page, pagination.page]);
+
+  useEffect(() => {
+    if (tableScrollRef.current) {
+      tableScrollRef.current.scrollTop = 0;
+    }
+  }, [pagination.page, query]);
+
+  const handleQueryChange = (nextQuery: string) => {
+    setQuery(nextQuery);
+    setPage(1);
+  };
+
+  const handlePrevPage = () => {
+    setPage(Math.max(1, pagination.page - 1));
+  };
+
+  const handleNextPage = () => {
+    setPage(Math.min(pagination.totalPages, pagination.page + 1));
+  };
+
+  const banner = getBannerCopy({
+    isLoading,
+    isFailed,
+    scanning,
+    errorCount: errors.length,
+    excludedCount: excludedPaths.length,
+    locale,
+    messages,
+  });
+
+  const isWaitingOrFailedEmpty = allRows.length === 0 && (isLoading || isFailed || scanning);
+  const hasQuery = query.trim().length > 0;
+  const formattedTotal = formatCount(allRows.length, locale);
+  const formattedFiltered = formatCount(filtered.length, locale);
+  const formattedRange = `${formatCount(pagination.rangeStart, locale)}–${formatCount(
+    pagination.rangeEnd,
+    locale,
+  )}`;
+
+  let countSummary: string;
+  if (allRows.length === 0) {
+    countSummary = messages.errors.shownCount(formatCount(0, locale), formatCount(0, locale));
+  } else if (filtered.length === 0) {
+    countSummary = messages.errors.filteredZeroCount(formattedTotal);
+  } else if (hasQuery) {
+    countSummary = messages.errors.filteredRangeCount(
+      formattedRange,
+      formattedFiltered,
+      formattedTotal,
+      filtered.length,
     );
-  }, [allRows, query]);
+  } else {
+    countSummary = messages.errors.rangeCount(
+      formatCount(pagination.rangeStart, locale),
+      formatCount(pagination.rangeEnd, locale),
+      formattedTotal,
+    );
+  }
 
-  const bannerTitle =
-    errors.length > 0 && excludedPaths.length > 0
-      ? messages.errors.bannerTitleCombined(
-          formatCount(errors.length, locale),
-          errors.length,
-          formatCount(excludedPaths.length, locale),
-        )
-      : errors.length === 0 && excludedPaths.length > 0
-        ? messages.errors.bannerTitleExcludedOnly(
-            formatCount(excludedPaths.length, locale),
-            excludedPaths.length,
-          )
-        : messages.errors.bannerTitle(formatCount(errors.length, locale), errors.length);
-
-  const bannerDesc =
-    errors.length === 0 && excludedPaths.length > 0
-      ? messages.errors.bannerDescExcludedOnly
-      : messages.errors.bannerDesc;
+  const bannerRole = isFailed
+    ? "alert"
+    : isLoading || (scanning && allRows.length === 0)
+      ? "status"
+      : undefined;
 
   return (
     <section className="errors-panel">
-      <div className="fda-banner">
+      <div
+        className={`fda-banner${isFailed ? " is-error" : isLoading ? " is-loading" : ""}`}
+        role={bannerRole}
+        aria-live={bannerRole === "status" ? "polite" : undefined}
+      >
         <div>
-          <h3>{bannerTitle}</h3>
-          <p>{bannerDesc}</p>
+          <h3 className="fda-banner-title">
+            {isLoading && <span className="scan-progress-dot" aria-hidden="true" />}
+            <span>{banner.title}</span>
+          </h3>
+          <p>{banner.desc}</p>
         </div>
         <div className="fda-actions">
+          {isFailed && onRetryErrors && (
+            <button
+              type="button"
+              className="btn-secondary access-retry-btn"
+              disabled={scanning}
+              onClick={onRetryErrors}
+            >
+              {messages.errors.retryLoad}
+            </button>
+          )}
           {hasCloudExcluded && !includeCloud && (
             <button
               type="button"
@@ -184,59 +326,88 @@ export function AccessErrorsView({
         </div>
       </div>
 
-      <div className="errors-search-row">
-        <input
-          type="search"
-          className="search-input"
-          placeholder={messages.errors.searchPlaceholder}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-        <span className="errors-count-hint">
-          {messages.errors.shownCount(
-            formatCount(filtered.length, locale),
-            formatCount(allRows.length, locale),
-          )}
-        </span>
-      </div>
+      {!isWaitingOrFailedEmpty && (
+        <>
+          <div className="errors-search-row">
+            <input
+              type="search"
+              className="search-input"
+              aria-label={messages.errors.searchAria}
+              placeholder={messages.errors.searchPlaceholder}
+              value={query}
+              onChange={(e) => handleQueryChange(e.target.value)}
+            />
+            <span className="errors-count-hint" aria-live="polite">
+              {countSummary}
+            </span>
+          </div>
 
-      <div className="table-scroll">
-        <table className="disk-table">
-          <thead>
-            <tr>
-              <th>{messages.errors.columns.path}</th>
-              <th>{messages.errors.columns.status}</th>
-              <th>{messages.errors.columns.reason}</th>
-              <th>{messages.errors.columns.detail}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filtered.slice(0, 500).map((row) => (
-              <tr key={row.key}>
-                <td className="error-path-cell">{row.path}</td>
-                <td
-                  className={
-                    row.kind === "excluded" ? "access-status-excluded" : "access-status-error"
-                  }
-                >
-                  {row.statusLabel}
-                </td>
-                <td className="access-reason-cell">{row.reasonLabel}</td>
-                <td className="muted-cell">{row.detail}</td>
-              </tr>
-            ))}
-            {filtered.length === 0 && (
-              <tr>
-                <td colSpan={4} className="table-empty">
-                  {allRows.length === 0
-                    ? messages.errors.emptyAllAccessible
-                    : messages.errors.emptyNoMatch}
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+          <div className="table-scroll" ref={tableScrollRef}>
+            <table className="disk-table">
+              <thead>
+                <tr>
+                  <th>{messages.errors.columns.path}</th>
+                  <th>{messages.errors.columns.status}</th>
+                  <th>{messages.errors.columns.reason}</th>
+                  <th>{messages.errors.columns.detail}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pagination.pageItems.map((row) => (
+                  <tr key={row.key}>
+                    <td className="error-path-cell">{row.path}</td>
+                    <td
+                      className={
+                        row.kind === "excluded" ? "access-status-excluded" : "access-status-error"
+                      }
+                    >
+                      {row.statusLabel}
+                    </td>
+                    <td className="access-reason-cell">{row.reasonLabel}</td>
+                    <td className="muted-cell">{row.detail}</td>
+                  </tr>
+                ))}
+                {filtered.length === 0 && (
+                  <tr>
+                    <td colSpan={4} className="table-empty">
+                      {allRows.length === 0
+                        ? messages.errors.emptyAllAccessible
+                        : messages.errors.emptyNoMatch}
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {pagination.totalPages > 1 && (
+            <nav className="errors-pagination" aria-label={messages.errors.paginationAria}>
+              <button
+                type="button"
+                className="btn-secondary access-page-btn"
+                disabled={!pagination.hasPrev}
+                onClick={handlePrevPage}
+              >
+                {messages.errors.previousPage}
+              </button>
+              <span className="errors-page-status" aria-live="polite">
+                {messages.errors.pageIndicator(
+                  formatCount(pagination.page, locale),
+                  formatCount(pagination.totalPages, locale),
+                )}
+              </span>
+              <button
+                type="button"
+                className="btn-secondary access-page-btn"
+                disabled={!pagination.hasNext}
+                onClick={handleNextPage}
+              >
+                {messages.errors.nextPage}
+              </button>
+            </nav>
+          )}
+        </>
+      )}
     </section>
   );
 }

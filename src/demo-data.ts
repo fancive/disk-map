@@ -916,12 +916,28 @@ export function demoSearchNodes(query: string, limit = 50): SearchResult[] {
     .filter(Boolean);
   if (tokens.length === 0) return [];
 
+  const powers: Record<string, number> = { "": 0, k: 3, m: 6, g: 9, t: 12 };
+  const filters = tokens.map((token) => {
+    if (token === "type:file") return (node: TreemapNodeView) => node.kind === "file";
+    if (token === "type:dir") return (node: TreemapNodeView) => node.kind === "directory";
+    const bound = token.match(/^(>=?|<=?)(\d+(?:\.\d+)?)([kmgt]?)b?$/);
+    if (!bound) return (node: TreemapNodeView) => node.path.toLowerCase().includes(token);
+    const bytes = Number(`${bound[2]}e${powers[bound[3]]}`);
+    return (node: TreemapNodeView) => {
+      const size = node.allocated_bytes;
+      switch (bound[1]) {
+        case ">": return size > bytes;
+        case ">=": return size >= bytes;
+        case "<": return size < bytes;
+        default: return size <= bytes;
+      }
+    };
+  });
   const matches: SearchResult[] = [];
 
   function walk(node: TreemapNodeView, parentNodeId: number) {
     if (node.kind !== "summary") {
-      const haystack = `${node.path} ${node.name}`.toLowerCase();
-      if (tokens.every((token) => haystack.includes(token))) {
+      if (filters.every((matches) => matches(node))) {
         matches.push({
           key: node.key,
           node_id: node.node_id,
@@ -952,6 +968,7 @@ export function demoInspectTrashTarget(path: string): TrashPreflight {
   const allocated = matched?.allocated_bytes ?? Math.round(128 * MB);
   return {
     path,
+    identity: matched?.key ?? path,
     name: matched?.name ?? fallbackName,
     is_dir: matched ? matched.kind === "directory" : true,
     file_count: matched?.file_count ?? 1,

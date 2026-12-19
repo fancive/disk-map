@@ -10,6 +10,7 @@ func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, c
 final class Model: ObservableObject {
     @Published var path: [Entry] = []
     @Published var busy = false
+    @Published var visited = 0
     @Published var error: String?
     @Published var query = ""
     private var scan: Task<Entry, Error>?
@@ -29,12 +30,20 @@ final class Model: ObservableObject {
         scan = nil
         busy = false
     }
-    func start(_ url: URL) {
+    func start(_ url: URL, restoring: Bool = false) {
         stop()
         let token = generation
+        let previous = restoring ? path.map(\.url) : []
+        visited = 0
         busy = true
         error = nil
-        let job = Task.detached(priority: .userInitiated) { try Entry.scan(url) }
+        let job = Task.detached(priority: .userInitiated) {
+            try Entry.scan(url) { count in
+                Task { @MainActor in
+                    if token == self.generation && self.busy { self.visited = count }
+                }
+            }
+        }
         scan = job
         Task {
             let result = await job.result
@@ -42,7 +51,9 @@ final class Model: ObservableObject {
             busy = false
             scan = nil
             switch result {
-            case .success(let tree): path = [tree]; query = ""
+            case .success(let tree):
+                path = tree.restoring(previous)
+                if path.last?.url != previous.last { query = "" }
             case .failure(let reason): error = reason.localizedDescription
             }
         }
@@ -114,7 +125,7 @@ struct Browser: View {
                 }
                 Spacer()
                 if let root = model.path.first, !model.busy {
-                    Button { model.start(root.url) } label: { Label(tr("Rescan", "重新扫描"), systemImage: "arrow.clockwise") }
+                    Button { model.start(root.url, restoring: true) } label: { Label(tr("Rescan", "重新扫描"), systemImage: "arrow.clockwise") }
                         .keyboardShortcut("r", modifiers: .command)
                 }
                 Button { model.choose() } label: { Label(tr("Choose Folder", "选择文件夹"), systemImage: "folder.badge.plus") }
@@ -124,6 +135,10 @@ struct Browser: View {
             if model.busy {
                 Spacer()
                 ProgressView(tr("Reading folder sizes…", "正在统计文件夹大小…"))
+                if model.visited > 0 {
+                    Text(tr("\(model.visited.formatted()) items checked", "已检查 \(model.visited.formatted()) 项"))
+                        .monospacedDigit().foregroundStyle(.secondary).padding(.top, 6)
+                }
                 Button(tr("Cancel","取消")) { model.stop() }.keyboardShortcut(.cancelAction).padding()
                 Spacer()
             } else if let current = model.path.last {
@@ -144,9 +159,7 @@ struct Browser: View {
         .tint(Color(red: 0.65, green: 0.29, blue: 0.19))
     }
     func contents(_ folder: Entry) -> some View {
-        let children = folder.children ?? []
-        let filtered = model.query.isEmpty ? children : children.filter { $0.name.localizedCaseInsensitiveContains(model.query) }
-        let top = Array(filtered.prefix(80).filter { $0.size > 0 })
+        let results = FolderResults(folder, query: model.query)
         return VStack(spacing: 0) {
             HStack(spacing: 20) {
                 Text(bytes(folder.size)).font(.system(size: 30, weight: .semibold, design: .rounded))
@@ -162,17 +175,23 @@ struct Browser: View {
             HStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(tr("SPACE MAP","空间地图")).font(.caption.bold()).foregroundStyle(.secondary)
-                    if top.isEmpty {
+                    if results.tiles.isEmpty {
                         Text(tr("No matching items with a positive size", "没有匹配的非空项目"))
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else { MapView(entries: top, open: model.enter) }
+                    } else { MapView(entries: results.tiles, open: model.enter) }
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(tr("LARGEST FIRST","按大小排列")).font(.caption.bold()).foregroundStyle(.secondary)
+                    HStack {
+                        Text(tr("LARGEST FIRST","按大小排列")).bold()
+                        Spacer()
+                        Text(tr("\(results.matches.count.formatted()) items · \(bytes(results.matchingBytes))",
+                                "\(results.matches.count.formatted()) 项 · \(bytes(results.matchingBytes))"))
+                            .monospacedDigit()
+                    }.font(.caption).foregroundStyle(.secondary)
                     ScrollView {
                         LazyVStack(spacing: 0) {
-                            ForEach(filtered) { item in
+                            ForEach(results.matches) { item in
                                 Button { model.enter(item) } label: {
                                     HStack {
                                         Image(systemName: item.folder ? "folder.fill" : "doc")
@@ -187,7 +206,7 @@ struct Browser: View {
                                 Divider()
                             }
                         }.padding(.trailing, 8)
-                    }
+                    }.id(folder.url)
                 }.frame(width: 310)
             }.padding(.horizontal, 20).padding(.bottom, 14)
             Divider()
