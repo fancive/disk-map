@@ -37,6 +37,7 @@ function getBannerCopy(params: {
   scanning: boolean;
   errorCount: number;
   excludedCount: number;
+  hasCloudExcluded: boolean;
   locale: Locale;
   messages: Messages;
 }): { title: string; desc: string } {
@@ -85,7 +86,9 @@ function getBannerCopy(params: {
   if (errorCount === 0 && excludedCount > 0) {
     return {
       title: messages.errors.bannerTitleExcludedOnly(exclFmt, excludedCount),
-      desc: messages.errors.bannerDescExcludedOnly,
+      desc: params.hasCloudExcluded
+        ? messages.errors.bannerDescExcludedOnly
+        : messages.errors.excludedDetails.self_cache,
     };
   }
 
@@ -109,6 +112,7 @@ export function AccessErrorsView({
 }: AccessErrorsViewProps) {
   const { locale, messages } = useI18n();
   const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("all");
   const [page, setPage] = useState(1);
   const tableScrollRef = useRef<HTMLDivElement>(null);
 
@@ -200,7 +204,10 @@ export function AccessErrorsView({
     messages.errors.status.inaccessible,
   ]);
 
-  const filtered = useMemo(() => filterAccessRows(allRows, query), [allRows, query]);
+  const filtered = useMemo(() => {
+    const rows = status === "all" ? allRows : allRows.filter((row) => row.kind === status);
+    return filterAccessRows(rows, query);
+  }, [allRows, query, status]);
 
   const pagination = useMemo(
     () => paginateItems(filtered, page, ACCESS_ERRORS_PAGE_SIZE),
@@ -217,7 +224,7 @@ export function AccessErrorsView({
     if (tableScrollRef.current) {
       tableScrollRef.current.scrollTop = 0;
     }
-  }, [pagination.page, query]);
+  }, [pagination.page, query, status]);
 
   const handleQueryChange = (nextQuery: string) => {
     setQuery(nextQuery);
@@ -238,12 +245,13 @@ export function AccessErrorsView({
     scanning,
     errorCount: errors.length,
     excludedCount: excludedPaths.length,
+    hasCloudExcluded,
     locale,
     messages,
   });
 
   const isWaitingOrFailedEmpty = allRows.length === 0 && (isLoading || isFailed || scanning);
-  const hasQuery = query.trim().length > 0;
+  const hasQuery = query.trim().length > 0 || status !== "all";
   const formattedTotal = formatCount(allRows.length, locale);
   const formattedFiltered = formatCount(filtered.length, locale);
   const formattedRange = `${formatCount(pagination.rangeStart, locale)}–${formatCount(
@@ -279,52 +287,58 @@ export function AccessErrorsView({
 
   return (
     <section className="errors-panel">
-      <div
-        className={`fda-banner${isFailed ? " is-error" : isLoading ? " is-loading" : ""}`}
-        role={bannerRole}
-        aria-live={bannerRole === "status" ? "polite" : undefined}
-      >
-        <div>
-          <h3 className="fda-banner-title">
-            {isLoading && <span className="scan-progress-dot" aria-hidden="true" />}
-            <span>{banner.title}</span>
-          </h3>
-          <p>{banner.desc}</p>
+      {(allRows.length > 0 || isWaitingOrFailedEmpty) && (
+        <div
+          className={`fda-banner${isFailed ? " is-error" : isLoading ? " is-loading" : ""}`}
+          role={bannerRole}
+          aria-live={bannerRole === "status" ? "polite" : undefined}
+        >
+          <div>
+            <h3 className="fda-banner-title">
+              {isLoading && <span className="scan-progress-dot" aria-hidden="true" />}
+              <span>{banner.title}</span>
+            </h3>
+            <p>{banner.desc}</p>
+          </div>
+          <div className="fda-actions">
+            {isFailed && onRetryErrors && (
+              <button
+                type="button"
+                className="btn-secondary access-retry-btn"
+                disabled={scanning}
+                onClick={onRetryErrors}
+              >
+                {messages.errors.retryLoad}
+              </button>
+            )}
+            {hasCloudExcluded && !includeCloud && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={scanning}
+                onClick={onEnableIncludeCloud}
+              >
+                {messages.errors.includeCloudButton}
+              </button>
+            )}
+            {errors.length > 0 && (
+              <>
+                <button type="button" className="btn-secondary" onClick={onOpenFda}>
+                  {messages.errors.openSettings}
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary-soft"
+                  disabled={scanning}
+                  onClick={onRefreshFull}
+                >
+                  {messages.errors.rescanAfterGranting}
+                </button>
+              </>
+            )}
+          </div>
         </div>
-        <div className="fda-actions">
-          {isFailed && onRetryErrors && (
-            <button
-              type="button"
-              className="btn-secondary access-retry-btn"
-              disabled={scanning}
-              onClick={onRetryErrors}
-            >
-              {messages.errors.retryLoad}
-            </button>
-          )}
-          {hasCloudExcluded && !includeCloud && (
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={scanning}
-              onClick={onEnableIncludeCloud}
-            >
-              {messages.errors.includeCloudButton}
-            </button>
-          )}
-          <button type="button" className="btn-secondary" onClick={onOpenFda}>
-            {messages.errors.openSettings}
-          </button>
-          <button
-            type="button"
-            className="btn-primary-soft"
-            disabled={scanning}
-            onClick={onRefreshFull}
-          >
-            {messages.errors.rescanAfterGranting}
-          </button>
-        </div>
-      </div>
+      )}
 
       {!isWaitingOrFailedEmpty && (
         <>
@@ -337,6 +351,19 @@ export function AccessErrorsView({
               value={query}
               onChange={(e) => handleQueryChange(e.target.value)}
             />
+            <select
+              className="search-input"
+              aria-label={messages.errors.columns.status}
+              value={status}
+              onChange={(e) => {
+                setStatus(e.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="all">{messages.errors.allStatuses}</option>
+              <option value="inaccessible">{messages.errors.status.inaccessible}</option>
+              <option value="excluded">{messages.errors.status.excluded}</option>
+            </select>
             <span className="errors-count-hint" aria-live="polite">
               {countSummary}
             </span>

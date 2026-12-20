@@ -15,6 +15,7 @@ import type {
   TreemapNodeView,
   ViewPayload,
 } from "./types";
+import { parseSearchQuery } from "./utils/search";
 import { classifyPathPurpose } from "./utils/purpose";
 
 // ---------------------------------------------------------------------------
@@ -909,34 +910,17 @@ function pruneDemoTree(
 }
 
 export function demoSearchNodes(query: string, limit = 50): SearchResult[] {
-  const tokens = query
-    .trim()
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (tokens.length === 0) return [];
-
-  const powers: Record<string, number> = { "": 0, k: 3, m: 6, g: 9, t: 12 };
-  const filters = tokens.map((token) => {
+  if (!query.trim() || limit <= 0) return [];
+  const { query: terms, minBytes = 0, maxBytes = Infinity } = parseSearchQuery(query);
+  const filters = terms.toLowerCase().split(/\s+/).filter(Boolean).map((token) => {
     if (token === "type:file") return (node: TreemapNodeView) => node.kind === "file";
     if (token === "type:dir") return (node: TreemapNodeView) => node.kind === "directory";
-    const bound = token.match(/^(>=?|<=?)(\d+(?:\.\d+)?)([kmgt]?)b?$/);
-    if (!bound) return (node: TreemapNodeView) => node.path.toLowerCase().includes(token);
-    const bytes = Number(`${bound[2]}e${powers[bound[3]]}`);
-    return (node: TreemapNodeView) => {
-      const size = node.allocated_bytes;
-      switch (bound[1]) {
-        case ">": return size > bytes;
-        case ">=": return size >= bytes;
-        case "<": return size < bytes;
-        default: return size <= bytes;
-      }
-    };
+    return (node: TreemapNodeView) => node.path.toLowerCase().includes(token);
   });
   const matches: SearchResult[] = [];
 
   function walk(node: TreemapNodeView, parentNodeId: number) {
-    if (node.kind !== "summary") {
+    if (node.kind !== "summary" && node.allocated_bytes >= minBytes && node.allocated_bytes <= maxBytes) {
       if (filters.every((matches) => matches(node))) {
         matches.push({
           key: node.key,
@@ -958,7 +942,7 @@ export function demoSearchNodes(query: string, limit = 50): SearchResult[] {
 
   walk(DEMO_TREE, DEMO_TREE.node_id ?? 0);
   matches.sort((a, b) => b.allocated_bytes - a.allocated_bytes);
-  return matches.slice(0, limit);
+  return matches.slice(0, Math.min(limit, 200));
 }
 
 export function demoInspectTrashTarget(path: string): TrashPreflight {

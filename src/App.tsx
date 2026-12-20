@@ -440,7 +440,7 @@ export function App() {
         if (!disposed) setDragHover(active);
       },
       onDrop: (paths) => {
-        if (disposed || paths.length === 0) return;
+        if (disposed || paths.length === 0 || document.querySelector('[role="dialog"]')) return;
         loadRoot(paths[0], maxDepthRef.current, false);
       },
     })
@@ -951,10 +951,7 @@ export function App() {
   // Global macOS keyboard shortcuts
   const keyDownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
   keyDownHandlerRef.current = (e: KeyboardEvent) => {
-    if (pendingTrash) {
-      if (e.key === "Escape" && !trashing) setPendingTrash(null);
-      return;
-    }
+    if (e.isComposing) return;
     if (document.querySelector('[role="dialog"]')) {
       return;
     }

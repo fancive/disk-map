@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import type { TrashPreflight } from "../types";
+import { TrashDialog } from "./TrashDialog";
 import { useTrashReview } from "./useTrashReview";
 import { useI18n } from "../i18n";
 import { formatBytes, formatCount } from "../utils/format";
@@ -24,7 +25,7 @@ export function TrashConfirmModal({
   const { locale, messages } = useI18n();
   const paths = useMemo(() => [path], [path]);
   const {
-    dialogRef, preflights, checking, preflightError, recheck, hasActiveHandles,
+    preflights, checking, preflightError, recheck, hasActiveHandles,
     forceWithHandles, setForceWithHandles, confirmDisabled,
   } = useTrashReview(paths, busy);
   const preflight = preflights[0];
@@ -35,13 +36,7 @@ export function TrashConfirmModal({
   const hasSparse = Boolean(preflight && preflight.sparse_files > 0);
 
   return (
-    <div
-      ref={dialogRef}
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="trash-modal-title"
-    >
+    <TrashDialog titleId="trash-modal-title" busy={busy} onCancel={onCancel}>
       <div className="modal-sheet">
         <h3 id="trash-modal-title">{messages.trashModal.title}</h3>
         <p className="modal-desc">{messages.trashModal.desc}</p>
@@ -171,7 +166,7 @@ export function TrashConfirmModal({
           </button>
         </div>
       </div>
-    </div>
+    </TrashDialog>
   );
 }
 

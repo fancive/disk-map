@@ -1537,7 +1537,23 @@ impl ScanSnapshot {
     }
 
     pub fn search_nodes(&self, query: &str, limit: usize) -> Vec<SearchResult> {
-        let Some(filter) = crate::search::SearchQuery::parse(query) else {
+        self.search_nodes_by_size(query, limit, None, None)
+    }
+
+    /// Intersect inclusive CLI bounds with any comparisons in the query.
+    pub fn search_nodes_by_size(
+        &self,
+        query: &str,
+        limit: usize,
+        min_bytes: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> Vec<SearchResult> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Some(filter) =
+            crate::search::SearchQuery::parse_with_bounds(query, min_bytes, max_bytes)
+        else {
             return Vec::new();
         };
         let tokens = &filter.tokens;
@@ -1548,7 +1564,7 @@ impl ScanSnapshot {
             return Vec::new();
         }
 
-        let max_results = limit.clamp(1, 200);
+        let max_results = limit.min(200);
 
         struct WorstFirstSearchResult(SearchResult);
 

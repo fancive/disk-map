@@ -7,6 +7,13 @@ on:
   pull_request:
 
 jobs:
+  store:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test scanner and verify ad hoc universal app
+        run: ./store/build.sh
+
   check:
     runs-on: macos-latest
     steps:
@@ -47,6 +54,3 @@ jobs:
 
       - name: Run Rust tests
         run: cargo test --locked --workspace
-
-      - name: Test and build the read-only Store app
-        run: ./store/build.sh

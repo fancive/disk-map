@@ -93,7 +93,7 @@ export const zhCN: Messages = {
     colorModePurpose: "用途分类",
     colorModeAge: "时间热度",
     colorModeGrowth: "增长高亮",
-    searchPlaceholder: "搜索路径（支持 >500M）...",
+    searchPlaceholder: "搜索路径或输入 >500M <2G",
     searchAria: "搜索已扫描路径",
     searchResultsAria: "搜索结果",
     searchLoading: "搜索中...",
@@ -388,6 +388,7 @@ export const zhCN: Messages = {
     includeCloudButton: "开启桌面与云盘扫描",
     searchPlaceholder: "筛选无法访问或默认跳过的路径...",
     searchAria: "筛选无法访问或默认跳过的路径",
+    allStatuses: "全部状态",
     shownCount: (shown: string, total: string) => `显示 ${shown} / ${total} 条`,
     rangeCount: (start: string, end: string, total: string) =>
       `显示第 ${start}–${end} 条，共 ${total} 条`,

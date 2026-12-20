@@ -27,6 +27,12 @@ struct Entry: Identifiable {
     private static let keySet = Set(keys)
 
     static func scan(_ url: URL, onProgress: (Int) -> Void = { _ in }) throws -> Entry {
+        try Task.checkCancellation()
+        // Recheck a previously selected URL in case the directory became a link.
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attributes[.type] as? FileAttributeType == .typeDirectory else {
+            throw CocoaError(.fileReadInvalidFileName, userInfo: [NSFilePathErrorKey: url.path])
+        }
         var visited = 0
         var lastUpdate = ContinuousClock.now
         let tree = try readDirectory(url, depth: 0) {
@@ -67,6 +73,7 @@ struct Entry: Identifiable {
             } catch is CancellationError { throw CancellationError() }
             catch { missed += 1 }
         }
+        try Task.checkCancellation()
         entries.sort { $0.size == $1.size ? $0.name < $1.name : $0.size > $1.size }
         return Entry(url: url, size: bytes, files: count, skipped: missed, children: entries)
     }

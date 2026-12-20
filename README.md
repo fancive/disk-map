@@ -36,6 +36,14 @@ disk-map search 'type:dir caches >1GB' ~/Library
 
 Each space-separated condition must match. Path fragments ignore case. Size filters compare **allocated bytes** with `>`, `>=`, `<` or `<=`. Units are decimal (1 GB = 1,000,000,000 bytes). Use K, M, G or T with an optional B, or omit the unit for bytes. Results are ranked largest first after filtering.
 
+For scripts, `--min-bytes` and `--max-bytes` set inclusive bounds in allocated bytes. These bounds combine with conditions in the query. Pass an empty string to filter by size alone.
+
+```bash
+disk-map search "" . --min-bytes 500000000 --max-bytes 1999999999 --limit 10 --format json
+```
+
+The app shows up to 30 results and the CLI accepts up to 200. In **Inaccessible**, use the status filter to distinguish read errors from skipped items.
+
 The snapshot includes scanned directories and up to 12 of the largest files per directory. Expand a summarized folder in the app before searching its contents. The [read-only Mac App Store edition](store/README.md) filters the current folder by name and reports logical sizes.
 
 Before moving items to Trash, Disk Map checks their paths and file identities again. If an item has been replaced, rescan and review the selection. Moving files to Trash alone does not free their space.

@@ -394,6 +394,44 @@ mod tests {
                 && h.key == format!("file:{}:index.bin", cache_xcode_id)
         }));
 
+        // A larger ancestor must not hide descendants in the requested range.
+        let smallest = hits.last().unwrap().allocated_bytes;
+        assert!(hits[0].allocated_bytes > smallest);
+        for query in ["xcode", "/", "archive"] {
+            let reference = snap.search_nodes(query, 200);
+            for (min, max) in [
+                (None, Some(smallest)),
+                (Some(smallest), Some(smallest)),
+                (Some(smallest + 1), None),
+            ] {
+                for limit in [0, 1, 20] {
+                    let expected: Vec<_> = reference
+                        .iter()
+                        .filter(|hit| {
+                            (min.unwrap_or(0)..=max.unwrap_or(u64::MAX))
+                                .contains(&hit.allocated_bytes)
+                        })
+                        .take(limit)
+                        .map(|hit| hit.key.clone())
+                        .collect();
+                    let actual: Vec<_> = snap
+                        .search_nodes_by_size(
+                            if query == "/" { "" } else { query },
+                            limit,
+                            min,
+                            max,
+                        )
+                        .into_iter()
+                        .map(|hit| hit.key)
+                        .collect();
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+        assert!(snap
+            .search_nodes_by_size("", 1, Some(10), Some(1))
+            .is_empty());
+
         // Multi-token path substring matching narrows to Library/Caches/Xcode and its file.
         let multi = snap.search_nodes("caches index", 50);
         assert_eq!(multi.len(), 1);

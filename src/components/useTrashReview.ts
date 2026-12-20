@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { inspectTrashBatch, inspectTrashTarget } from "../api";
 import { useI18n } from "../i18n";
 import type { TrashPreflight } from "../types";
@@ -17,8 +17,6 @@ export function useTrashReview(paths: string[] | null, busy: boolean) {
   const [attempt, setAttempt] = useState(0);
   const request = useMemo(() => ({ paths, attempt }), [paths, attempt]);
   const [review, setReview] = useState<Review | null>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
-  const open = Boolean(paths?.length);
   const mismatch = messages.trashModal.mismatch;
 
   useEffect(() => {
@@ -32,7 +30,7 @@ export function useTrashReview(paths: string[] | null, busy: boolean) {
         const results = targets.length === 1
           ? [await inspectTrashTarget(targets[0])]
           : await inspectTrashBatch(targets);
-        if (results.length !== targets.length || results.some((r, i) => !r.identity || r.path !== targets[i])) {
+        if (!matchesSelection(targets, results)) {
           throw new Error(mismatch);
         }
         if (!cancelled) setReview({ request, results, error: null, acknowledged: false });
@@ -45,44 +43,31 @@ export function useTrashReview(paths: string[] | null, busy: boolean) {
     return () => { cancelled = true; };
   }, [request, paths, mismatch]);
 
-  useLayoutEffect(() => {
-    const dialog = dialogRef.current;
-    if (!open || !dialog) return;
-    const previous = document.activeElement;
-    dialog.querySelector<HTMLElement>(".modal-actions .btn-secondary")?.focus();
-    function keepFocus(event: KeyboardEvent) {
-      if (event.key !== "Tab" || !dialog) return;
-      const controls = dialog.querySelectorAll<HTMLElement>("button:enabled, input:enabled");
-      const first = controls[0];
-      const last = controls[controls.length - 1];
-      const outside = !dialog.contains(document.activeElement);
-      if (outside || document.activeElement === (event.shiftKey ? first : last)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first)?.focus();
-      }
-    }
-    window.addEventListener("keydown", keepFocus, true);
-    return () => {
-      window.removeEventListener("keydown", keepFocus, true);
-      if (previous instanceof HTMLElement) previous.focus();
-    };
-  }, [open]);
+  return {
+    ...reviewStatus(request, review, busy),
+    setForceWithHandles: (acknowledged: boolean) => {
+      if (review?.request === request) setReview({ ...review, acknowledged });
+    },
+    recheck: () => setAttempt((n) => n + 1),
+  };
+}
 
+export function reviewStatus(request: Review["request"], review: Review | null, busy: boolean) {
   const current = review?.request === request ? review : null;
   const preflights = current?.results ?? [];
   const hasActiveHandles = preflights.some((item) => item.active_handles.length > 0);
   const forceWithHandles = current?.acknowledged ?? false;
   return {
-    dialogRef,
     preflights,
     checking: !current,
     preflightError: current?.error,
     hasActiveHandles,
     forceWithHandles,
-    setForceWithHandles: (acknowledged: boolean) => {
-      if (current) setReview({ ...current, acknowledged });
-    },
-    recheck: () => setAttempt((n) => n + 1),
     confirmDisabled: busy || !preflights.length || (hasActiveHandles && !forceWithHandles),
   };
+}
+
+export function matchesSelection(paths: string[], results: TrashPreflight[]) {
+  return paths.length > 0 && results.length === paths.length &&
+    results.every((report, i) => Boolean(report.identity) && report.path === paths[i]);
 }

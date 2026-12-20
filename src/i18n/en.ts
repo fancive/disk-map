@@ -91,7 +91,7 @@ export const en = {
     colorModePurpose: "Purpose",
     colorModeAge: "Age",
     colorModeGrowth: "Growth",
-    searchPlaceholder: "Search paths (e.g. >500M)...",
+    searchPlaceholder: "Search paths or >500M <2G",
     searchAria: "Search scanned paths",
     searchResultsAria: "Search results",
     searchLoading: "Searching...",
@@ -394,6 +394,7 @@ export const en = {
     includeCloudButton: "Include Desktop & Cloud",
     searchPlaceholder: "Filter inaccessible and skipped paths...",
     searchAria: "Filter inaccessible and skipped paths",
+    allStatuses: "All statuses",
     shownCount: (shown: string, total: string) => `Showing ${shown} of ${total}`,
     rangeCount: (start: string, end: string, total: string) =>
       `Showing ${start}–${end} of ${total}`,

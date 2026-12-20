@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { TrashDialog } from "./TrashDialog";
 import { useTrashReview } from "./useTrashReview";
 import { useI18n } from "../i18n";
 import type { CollectorItem, TrashPreflight } from "../types";
@@ -24,7 +25,7 @@ export function CollectorTray({
   const [reviewOpen, setReviewOpen] = useState(false);
   const paths = useMemo(() => reviewOpen ? items.map((item) => item.path) : null, [items, reviewOpen]);
   const {
-    dialogRef, preflights, checking, preflightError, recheck, hasActiveHandles,
+    preflights, checking, preflightError, recheck, hasActiveHandles,
     forceWithHandles, setForceWithHandles, confirmDisabled,
   } = useTrashReview(paths, busy);
 
@@ -39,19 +40,6 @@ export function CollectorTray({
       setReviewOpen(false);
     }
   }, [items.length]);
-
-  useEffect(() => {
-    if (!reviewOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !busy) {
-        e.preventDefault();
-        e.stopPropagation();
-        setReviewOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [reviewOpen, busy]);
 
   if (items.length === 0) return null;
 
@@ -147,12 +135,10 @@ export function CollectorTray({
       </section>
 
       {reviewOpen && (
-        <div
-          ref={dialogRef}
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="batch-trash-modal-title"
+        <TrashDialog
+          titleId="batch-trash-modal-title"
+          busy={busy}
+          onCancel={() => setReviewOpen(false)}
         >
           <div className="modal-sheet modal-sheet-wide">
             <h3 id="batch-trash-modal-title">{messages.collector.modalTitle}</h3>
@@ -310,7 +296,7 @@ export function CollectorTray({
               </button>
             </div>
           </div>
-        </div>
+        </TrashDialog>
       )}
     </>
   );

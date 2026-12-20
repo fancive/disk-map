@@ -1753,7 +1753,14 @@ input {
   box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
+.errors-panel select.search-input {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
 .errors-count-hint {
+  margin-left: auto;
   font-size: var(--text-sm);
   color: var(--ink-secondary);
   font-variant-numeric: tabular-nums;

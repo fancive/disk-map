@@ -33,6 +33,13 @@ enum ScanTests {
         try manager.removeItem(at: sub)
         let fallback = try Entry.scan(root).restoring(previous)
         precondition(fallback.count == 1 && fallback.first?.size == 40)
+        try Data([1]).write(to: sub)
+        let replaced = try Entry.scan(root).restoring(previous)
+        precondition(replaced.count == 1 && replaced[0].size == 41)
+        do {
+            _ = try Entry.scan(root.appendingPathComponent("escape"))
+            preconditionFailure("Selected root must not follow a symbolic link")
+        } catch is CocoaError {}
         let frame = CGRect(x: 0, y: 0, width: 400, height: 200)
         precondition(Tile.layout([0,0], in: frame).isEmpty)
         for sizes: [Int64] in [[60,40], [1,0,1], [1000,10,1], [10], [1,2,3,4,5]] {
